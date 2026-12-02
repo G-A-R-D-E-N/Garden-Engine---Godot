@@ -1,0 +1,82 @@
+name: Radicle cache warm-up
+
+# Requires the public default branch (main): only default-branch caches are restorable by ci/pr-N runs.
+# Copied to public main; sync-from-private does not publish files in public-main/.
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: radicle-cache-warmup
+  cancel-in-progress: false
+
+jobs:
+  radicle-linux:
+    name: Warm the Linux Radicle binary cache on main
+    runs-on: ubuntu-24.04
+    environment: garden-engine-ci
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Fetch pinned Radicle CMakeLists.txt from private main
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ secrets.GE_PUBLIC_CI_TOKEN }}
+        run: |
+          set -euo pipefail
+          [ -n "$GH_TOKEN" ] || { echo "::error::GE_PUBLIC_CI_TOKEN is not set"; exit 1; }
+          mkdir -p opencw/native/radicle
+          gh api -H "Accept: application/vnd.github.raw" "repos/G-A-R-D-E-N/Garden-Engine/contents/opencw/native/radicle/CMakeLists.txt?ref=main" > opencw/native/radicle/CMakeLists.txt
+
+      - name: Resolve the pinned Radicle commit
+        timeout-minutes: 5
+        id: radicle_key
+        run: |
+          set -euo pipefail
+          commit=$(sed -n 's/^set(RADICLE_COMMIT \([0-9a-f]\{40\}\))$/\1/p' opencw/native/radicle/CMakeLists.txt)
+          [ -n "$commit" ] || { echo "::error::no RADICLE_COMMIT in opencw/native/radicle/CMakeLists.txt"; exit 1; }
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+      - name: Restore or save compiled Radicle binary cache on main
+        timeout-minutes: 5
+        id: radicle_cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: opencw/native/radicle/bin
+          key: radicle-${{ runner.os }}-${{ steps.radicle_key.outputs.commit }}-${{ hashFiles('opencw/native/radicle/CMakeLists.txt') }}
+
+      - name: Fetch Radicle at the pinned commit
+        timeout-minutes: 5
+        if: steps.radicle_cache.outputs.cache-hit != 'true'
+        env:
+          RADICLE_TOKEN: ${{ secrets.GE_RADICLE_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          [ -n "$RADICLE_TOKEN" ] || { echo "::error::GE_RADICLE_READ_TOKEN is not set"; exit 1; }
+          commit="${{ steps.radicle_key.outputs.commit }}"
+          basic=$(printf 'x-access-token:%s' "$RADICLE_TOKEN" | base64 -w0)
+          echo "::add-mask::$basic"
+          git init --quiet radicle-src
+          git -C radicle-src remote add origin https://github.com/G-A-R-D-E-N/GardenTools.git
+          git -C radicle-src -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $basic" fetch --quiet --depth=1 origin "$commit"
+          git -C radicle-src checkout --quiet FETCH_HEAD
+
+      - name: Build Radicle
+        timeout-minutes: 20
+        if: steps.radicle_cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          gen=()
+          command -v ninja >/dev/null 2>&1 && gen=(-G Ninja)
+          cmake "${gen[@]}" -S opencw/native/radicle -B opencw/native/radicle/build -DCMAKE_BUILD_TYPE=None \
+            -DCMAKE_C_FLAGS="-O1 -fno-diagnostics-show-caret" -DCMAKE_CXX_FLAGS="-O1 -fno-diagnostics-show-caret" \
+            "-DFETCHCONTENT_SOURCE_DIR_RADICLE=$GITHUB_WORKSPACE/radicle-src"
+          cmake --build opencw/native/radicle/build --target radicle_c --parallel "$(nproc)"
+          rm -f opencw/native/radicle/bin/Radicle.props
+          ls -la opencw/native/radicle/bin/*radicle*
