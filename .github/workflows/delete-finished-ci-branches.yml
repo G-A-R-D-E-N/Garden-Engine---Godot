@@ -1,6 +1,13 @@
 name: Delete finished CI branches
 
 on:
+  workflow_run:
+    workflows:
+      - opencw-tests
+      - launcher-tests
+      - devsync-tests
+      - setup-ci
+    types: [completed]
   schedule:
     - cron: "*/30 * * * *"
   workflow_dispatch:
@@ -9,7 +16,7 @@ permissions: {}
 
 concurrency:
   group: delete-finished-ci-branches
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   sweep:
@@ -26,7 +33,7 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          cutoff=$(date -u -d '15 minutes ago' +%FT%TZ)
+          cutoff=$(date -u -d '2 minutes ago' +%FT%TZ)
           workers="${SWEEP_WORKERS:-8}"
           running=0
           gh api "repos/$REPO/git/matching-refs/heads/ci/" --paginate --jq '.[] | "\(.ref) \(.object.sha)"' > refs.txt
@@ -93,9 +100,10 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          cutoff=$(date -u -d '15 minutes ago' +%FT%TZ)
+          cutoff=$(date -u -d '2 minutes ago' +%FT%TZ)
+          stale_cutoff=$(date -u -d '2 hours ago' +%FT%TZ)
           workers="${SWEEP_WORKERS:-8}"
-          limit="${MAX_DELETIONS:-1000}"
+          limit="${MAX_DELETIONS:-2500}"
           gh api "repos/$REPO/deployments?environment=garden-engine-ci&per_page=100" --paginate \
             --jq '.[] | "\(.id) \(.created_at)"' > deployments.txt
           rm -f deploy_failed.flag
@@ -110,7 +118,13 @@ jobs:
               state=$(gh api "repos/$REPO/deployments/$id/statuses?per_page=1" --jq '.[0].state // ""' 2>/dev/null || true)
               case "$state" in
                 success|failure|error|inactive) ;;
-                *) exit 0 ;;
+                *)
+                  if [[ "$created" < "$stale_cutoff" ]]; then
+                    gh api -X POST "repos/$REPO/deployments/$id/statuses" -f state=inactive >/dev/null 2>&1 || true
+                  else
+                    exit 0
+                  fi
+                  ;;
               esac
               if ! gh api -X DELETE "repos/$REPO/deployments/$id" >/dev/null 2>&1; then
                 gh api -X POST "repos/$REPO/deployments/$id/statuses" -f state=inactive >/dev/null 2>&1 || true
