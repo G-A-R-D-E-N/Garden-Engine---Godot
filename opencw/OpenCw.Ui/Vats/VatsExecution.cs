@@ -1,0 +1,126 @@
+namespace OpenCommonwealth.Services.Ui.Vats
+{
+public interface IVatsShotSink
+{
+    bool CriticalArmed { get; }
+
+    bool CanTarget(string targetId);
+
+    bool TryConsumeRound();
+
+    void SpendActionPoints(int cost);
+
+    void ApplyDamage(string targetId, string partId);
+}
+
+public static class VatsExecution
+{
+    public static IReadOnlyList<VatsShot> Run(IReadOnlyList<VatsQueued> queue, VatsSnapshot snapshot, IVatsShotSink sink, Func<double> roll)
+    {
+        ArgumentNullException.ThrowIfNull(queue);
+        ArgumentNullException.ThrowIfNull(snapshot);
+        ArgumentNullException.ThrowIfNull(sink);
+        ArgumentNullException.ThrowIfNull(roll);
+        var shots = new List<VatsShot>(queue.Count);
+        foreach (var action in queue)
+            shots.Add(Resolve(action, snapshot, sink, roll));
+        return shots;
+    }
+
+    public static VatsShot Resolve(VatsQueued action, VatsSnapshot snapshot, IVatsShotSink sink, Func<double> roll)
+    {
+        var part = snapshot.Targets.FirstOrDefault(t => t.Id == action.TargetId)?.Parts.FirstOrDefault(p => p.Id == action.PartId);
+        if (part is null || !sink.CanTarget(action.TargetId) || !sink.TryConsumeRound())
+            return new VatsShot(action, 0, VatsShotResult.Skipped);
+        var chance = VatsMenuModel.DisplayChance(part.HitChance);
+        sink.SpendActionPoints(action.Cost);
+        var hit = sink.CriticalArmed || roll() * 100 < chance;
+        if (hit)
+            sink.ApplyDamage(action.TargetId, action.PartId);
+        return new VatsShot(action, chance, hit ? VatsShotResult.Hit : VatsShotResult.Miss);
+    }
+}
+}
+
+namespace OpenCommonwealth.Services.Ui.Vats
+{
+internal sealed class VatsPlayback(IReadOnlyList<VatsQueued> queue, VatsSnapshot snapshot, IVatsShotSink sink, Func<double> roll, double interval)
+{
+    private readonly IReadOnlyList<VatsQueued> _queue = queue.ToArray();
+    private int _next;
+    private double _wait;
+
+    public event Action<VatsShot>? ShotResolved;
+
+    public bool Aborted { get; private set; }
+
+    public bool Done => Aborted || (_next >= _queue.Count && _wait <= 0);
+
+    public bool Advance(double delta)
+    {
+        if (Done)
+            return true;
+        _wait -= Math.Max(0, delta);
+        if (_wait <= 0 && _next < _queue.Count)
+        {
+            var shot = VatsExecution.Resolve(_queue[_next++], snapshot, sink, roll);
+            _wait = shot.Result == VatsShotResult.Skipped ? 0 : Math.Max(0, interval);
+            ShotResolved?.Invoke(shot);
+        }
+        return Done;
+    }
+
+    public void Abort() => Aborted = true;
+}
+}
+
+namespace OpenCommonwealth.Services.Ui.Vats
+{
+public sealed class VatsPlaybackRun
+{
+    private readonly VatsMenuModel _model;
+    private readonly IVatsShotSink _sink;
+    private readonly Func<double> _roll;
+    private readonly double _interval;
+    private VatsPlayback? _playback;
+
+    public VatsPlaybackRun(VatsMenuModel model, IVatsShotSink sink, Func<double> roll, double interval = VatsAssumptions.ShotIntervalSeconds)
+    {
+        ArgumentNullException.ThrowIfNull(model);
+        ArgumentNullException.ThrowIfNull(sink);
+        ArgumentNullException.ThrowIfNull(roll);
+        _model = model;
+        _sink = sink;
+        _roll = roll;
+        _interval = interval;
+        model.Accepted += queue =>
+        {
+            _playback = new VatsPlayback(queue, model.Snapshot, sink, roll, interval);
+            _playback.ShotResolved += model.ReportShot;
+        };
+        model.PlaybackAbortRequested += () => _playback?.Abort();
+        model.Closed += _ => _playback = null;
+    }
+
+    public void Tick(double delta)
+    {
+        if (_playback is not { } playback)
+            return;
+        bool done;
+        try { done = playback.Advance(delta); }
+        catch
+        {
+            _playback = null;
+            _model.Finish();
+            throw;
+        }
+        if (!done)
+            return;
+        _playback = null;
+        if (playback.Aborted)
+            _model.Abort();
+        else
+            _model.Finish();
+    }
+}
+}

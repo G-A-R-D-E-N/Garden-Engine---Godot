@@ -1,0 +1,240 @@
+using System;
+using System.Collections.Generic;
+using Godot;
+using OpenCommonwealth.Services.Dialogue;
+using OpenCommonwealth.Services.Ui.Dialogs;
+using FormKey = Radicle.Interop.FormKey;
+
+namespace OpenCommonwealth.Services.Audio;
+
+public partial class NpcVoice : Node
+{
+    public const string NodeName = "NpcVoice";
+    private const string HeadBone = "HEAD";
+    private const float FallbackHeadHeight = 1.6f;
+
+    private readonly Dictionary<DialogueNode, VoiceClip> _clips = new(ReferenceEqualityComparer.Instance);
+    private readonly SessionKeyedCache<FormKey, string?> _voiceTypes = new();
+    private readonly LoadSession.Stamp _session = new();
+    private Node3D? _npc;
+    private AudioStreamPlayer3D? _player;
+    private AudioStreamPlayer? _playerLine;
+    private string? _playerVoiceType;
+    private bool _playerVoiceResolved;
+    private LipSyncDriver? _lips;
+    private Action? _completion;
+
+    public static NpcVoice For(Node3D npc)
+    {
+        if (npc.GetNodeOrNull<NpcVoice>(NodeName) is { } existing)
+        {
+            existing.ProcessMode = ProcessModeEnum.Always;
+            return existing;
+        }
+        var voice = new NpcVoice { Name = NodeName, ProcessMode = ProcessModeEnum.Always, _npc = npc };
+        npc.AddChild(voice);
+        return voice;
+    }
+
+    public DialogueNode Prepare(DialogueNode node)
+    {
+        SyncLoadSession();
+        if (node.Voice is not { } voice || LoadClip(voice) is not { } clip) return node;
+        return AttachPrepared(node, clip);
+    }
+
+    public DialogueNode AttachPrepared(DialogueNode node, VoiceClip? clip)
+    {
+        SyncLoadSession();
+        if (clip is null) return node;
+        int ms = VoiceTiming.LineMs(clip.Seconds);
+        var voiced = ms > 0 ? node with { LineDurationMs = ms } : node;
+        _clips[voiced] = clip;
+        return voiced;
+    }
+
+    public static VoiceClip? PreloadVoice(DialogueNode node)
+    {
+        if (node.Voice is not { } voice) return null;
+        try
+        {
+            string? voiceType = voice.PlayerLine ? ResolvePlayerVoiceTypeStatic() : voice.VoiceType is { } type ? ResolveVoiceTypeNameStatic(type) : null;
+            var candidates = VoiceFiles.Candidates(voice, voiceType);
+            var clip = GameAudio.LoadVoice(candidates);
+            if (clip is null && GameLoader.ActiveRecords is not null) GD.Print($"[Voice] {voice.Info}: no voice file among {string.Join(", ", candidates)}.");
+            return clip;
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            GD.PushWarning($"[Voice] {voice.Info}: {e.Message}");
+            return null;
+        }
+    }
+
+    private static string? ResolveVoiceTypeNameStatic(FormKey type) =>
+        PlayRecordAccess.TryReadActiveRecords<string?>(records => records.Environment.Winner(type) is { } record ? records.Environment.Info(record).EditorId : null, out var name, ex => GD.PushWarning($"WorldAudioVoice.ResolveVoiceTypeNameStatic record read failed: {ex.Message}"))
+            ? name
+            : null;
+
+    private static string? ResolvePlayerVoiceTypeStatic() =>
+        PlayRecordAccess.TryReadActiveRecords(records => VoiceFiles.PlayerVoiceType(records), out var voice, ex => GD.PushWarning($"WorldAudioVoice.ResolvePlayerVoiceTypeStatic record read failed: {ex.Message}"))
+            ? voice
+            : null;
+
+    public void Play(DialogueNode node) => Play(node, null);
+
+    public bool Play(DialogueNode node, Action? completion)
+    {
+        SyncLoadSession();
+        Stop();
+        if (!Alive || !_clips.TryGetValue(node, out var clip) || _npc is null || !GodotObject.IsInstanceValid(_npc)) return false;
+        _completion = completion;
+        if (node.Voice?.PlayerLine == true)
+        {
+            PlayerLinePlayer().Stream = clip.Stream;
+            _playerLine!.Play();
+            if (_playerLine.Playing)
+                GD.Print($"[Audio] voice playback started (player): {node.Voice.Info}");
+            if (!_playerLine.Playing) { _completion = null; return false; }
+            return true;
+        }
+        var player = Player();
+        player.Stream = clip.Stream;
+        player.Play();
+        if (player.Playing)
+            GD.Print($"[Audio] voice playback started (npc): {node.Voice?.Info}");
+        if (_lips is null || !GodotObject.IsInstanceValid(_lips))
+        {
+            _lips = new LipSyncDriver { Name = LipSyncDriver.NodeName };
+            AddChild(_lips);
+        }
+        if (!player.Playing) { _completion = null; return false; }
+        _lips.Begin(clip.Lip, player, _npc);
+        return true;
+    }
+
+    private bool Alive => GodotObject.IsInstanceValid(this);
+
+    public void Stop()
+    {
+        if (!Alive) return;
+        if (_lips is { } lips && GodotObject.IsInstanceValid(lips)) lips.End();
+        if (_player is { } player && GodotObject.IsInstanceValid(player)) player.Stop();
+        if (_playerLine is { } line && GodotObject.IsInstanceValid(line)) line.Stop();
+        CompletePlayback();
+    }
+
+    private void CompletePlayback()
+    {
+        var completion = _completion;
+        _completion = null;
+        completion?.Invoke();
+    }
+
+    public override void _ExitTree() => Stop();
+
+    public void Reset()
+    {
+        SyncLoadSession();
+        Stop();
+        _clips.Clear();
+    }
+
+    private void SyncLoadSession()
+    {
+        if (!_session.Changed()) return;
+        _clips.Clear();
+        _playerVoiceType = null;
+        _playerVoiceResolved = false;
+        Stop();
+    }
+
+    private VoiceClip? LoadClip(VoiceRef voice)
+    {
+        try
+        {
+            string? voiceType = voice.PlayerLine ? PlayerVoiceType() : voice.VoiceType is { } type ? VoiceTypeName(type) : null;
+            var candidates = VoiceFiles.Candidates(voice, voiceType);
+            var clip = GameAudio.LoadVoice(candidates);
+            if (clip is null && GameLoader.ActiveRecords is not null) GD.Print($"[Voice] {voice.Info}: no voice file among {string.Join(", ", candidates)}.");
+            return clip;
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            GD.PushWarning($"[Voice] {voice.Info}: {e.Message}");
+            return null;
+        }
+    }
+
+    private string? VoiceTypeName(FormKey type)
+    {
+        int sessionId = GameLoader.SessionId;
+        return _voiceTypes.GetOrResolve(sessionId, type, () => GameLoader.SessionId, () =>
+            PlayRecordAccess.TryReadActiveRecords<string?>(records => records.Environment.Winner(type) is { } record ? records.Environment.Info(record).EditorId : null, out var name, ex => GD.PushWarning($"WorldAudioVoice.VoiceTypeName record read failed: {ex.Message}"))
+                ? (true, name)
+                : (false, null));
+    }
+
+    private string? PlayerVoiceType()
+    {
+        SyncLoadSession();
+        if (_playerVoiceResolved) return _playerVoiceType;
+        int sessionId = GameLoader.SessionId;
+        if (!PlayRecordAccess.TryReadActiveRecords<string?>(records => VoiceFiles.PlayerVoiceType(records), out var voiceType, ex => GD.PushWarning($"WorldAudioVoice.PlayerVoiceType record read failed: {ex.Message}"))) return null;
+        if (GameLoader.SessionId == sessionId)
+        {
+            _playerVoiceType = voiceType;
+            _playerVoiceResolved = true;
+        }
+        return voiceType;
+    }
+
+    private AudioStreamPlayer PlayerLinePlayer()
+    {
+        if (_playerLine is { } existing && GodotObject.IsInstanceValid(existing)) return existing;
+        _playerLine = new AudioStreamPlayer
+        {
+            Name = "PlayerVoice",
+            Bus = MixBuses.Of(MixBuses.Voice),
+            ProcessMode = ProcessModeEnum.Always,
+        };
+        _playerLine.Finished += CompletePlayback;
+        AddChild(_playerLine);
+        return _playerLine;
+    }
+
+    private AudioStreamPlayer3D Player()
+    {
+        if (_player is { } existing && GodotObject.IsInstanceValid(existing)) return existing;
+        _player = new AudioStreamPlayer3D
+        {
+            Name = "Voice",
+            Bus = MixBuses.Of(MixBuses.Voice),
+            ProcessMode = ProcessModeEnum.Always,
+        };
+        _player.Finished += CompletePlayback;
+        var skeleton = FindSkeleton(_npc!);
+        if (skeleton is not null && skeleton.FindBone(HeadBone) >= 0)
+        {
+            var attachment = new BoneAttachment3D { Name = "VoiceHead", BoneName = HeadBone };
+            skeleton.AddChild(attachment);
+            attachment.AddChild(_player);
+        }
+        else
+        {
+            _npc!.AddChild(_player);
+            _player.Position = new Vector3(0, FallbackHeadHeight, 0);
+        }
+        return _player;
+    }
+
+    private static Skeleton3D? FindSkeleton(Node node)
+    {
+        foreach (var child in node.GetChildren())
+        {
+            if (child is Skeleton3D skeleton) return skeleton;
+            if (FindSkeleton(child) is { } nested) return nested;
+        }
+        return null;
+    }
+}

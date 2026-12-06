@@ -1,0 +1,135 @@
+namespace OpenCommonwealth.Services.Hkx;
+
+using System;
+using System.Collections.Generic;
+using Godot;
+using Newtonsoft.Json.Linq;
+using OpenCommonwealth.Services;
+using OpenCommonwealth.Services.Materials;
+using OpenCommonwealth.Services.Materials.OpenPbr;
+using OpenCommonwealth.Services.Materials.OpenPbr.Fo4;
+
+internal static class NifSkinMaterialBuilder
+{
+    internal static bool ShouldCastSkinnedShadow(Fo4MaterialDef def) =>
+        !def.IsEffect
+        && def.AlphaMode != Fo4AlphaMode.Blend
+        && ShadowCasting.Shadowless(def) == ShadowlessReason.None
+        && !OverlayDraw.EyeShape(def.ShapeName, "EyesWet")
+        && !OverlayDraw.EyeShape(def.ShapeName, "EyesAO")
+        && !OverlayDraw.EyeShape(def.ShapeName, "EyeLashes");
+
+    internal static Fo4MaterialDef? LitMaterial(JObject shape, string nifPath, Func<Fo4MaterialDef> resolve)
+    {
+        if (shape["lighting"] is not JObject) return null;
+        try { return resolve(); }
+        catch (Exception ex)
+        {
+            DebugLog.Exception("HideShape:" + nifPath, ex);
+            return null;
+        }
+    }
+
+    internal static bool TakesBlendedEffectDraw(Fo4MaterialDef def)
+    {
+        if (!def.IsEffect || Fo4Glass.Is(def) || OverlayDraw.EyeShape(def.ShapeName, "EyesWet")) return false;
+        def.ZWrite = false;
+        return true;
+    }
+
+    internal static Material? BuildMaterial(
+        Fo4MaterialDef def,
+        CubemapBake.ShapeBakes? bakes,
+        string pieceId,
+        string resolvedNifPath,
+        string outDirRes,
+        string outDirAbs,
+        string dataRoot,
+        float[]? skinTint,
+        IReadOnlyList<FaceTintLayer>? faceLayers,
+        string? shapeKey,
+        Fo4SpecularOptions specularOptions,
+        Func<string, TextureRole, Texture2D?> sharedTextureLoader)
+    {
+        var factory = new GodotMaterialFactory((path, role) => role == TextureRole.PaletteBaked
+            ? NifSkinTextureCache.GetOrCreatePaletteTexture(def, resolvedNifPath, outDirRes, outDirAbs, dataRoot)
+            : sharedTextureLoader(path, role));
+
+        if (!TakesBlendedEffectDraw(def))
+            return BuildOpenPbrMaterial(def, factory, bakes, pieceId, resolvedNifPath, outDirRes, outDirAbs, dataRoot, skinTint, faceLayers, shapeKey, specularOptions, sharedTextureLoader);
+        return factory.Build(def);
+    }
+
+    private static Material? BuildOpenPbrMaterial(
+        Fo4MaterialDef def,
+        GodotMaterialFactory factory,
+        CubemapBake.ShapeBakes? bakes,
+        string pieceId,
+        string resolvedNifPath,
+        string outDirRes,
+        string outDirAbs,
+        string dataRoot,
+        float[]? skinTint,
+        IReadOnlyList<FaceTintLayer>? faceLayers,
+        string? shapeKey,
+        Fo4SpecularOptions specularOptions,
+        Func<string, TextureRole, Texture2D?> sharedTextureLoader)
+    {
+        var glass = Fo4OpenPbrSlots.TransmittingGlass(def, () => factory.ResolveLitAlbedo(def).Texture, outDirRes, outDirAbs)?.ForNif(TextureService.SourceName(resolvedNifPath));
+        if (glass == null && def.IsEffect && !OverlayDraw.EyeShape(def.ShapeName, "EyesWet")) return factory.Build(def);
+        var cubeBake = glass != null ? null : bakes?.DiffuseFor(pieceId);
+        var tinted = skinTint == null && faceLayers == null ? null
+            : NifSkinTextureCache.GetOrCreateSkinTintTexture(def, cubeBake, skinTint, faceLayers, resolvedNifPath, outDirRes, outDirAbs, dataRoot);
+        var cubeDiffuse = tinted == null && cubeBake != null ? NifSkinTextureCache.GetOrCreateBakedTexture(cubeBake, outDirRes, outDirAbs) : null;
+        var (albedo, paletteDerived) = tinted != null ? (tinted, false) : factory.ResolveLitAlbedo(def, cubeDiffuse);
+        var normal = string.IsNullOrWhiteSpace(def.NormalPath) ? null
+            : sharedTextureLoader(def.NormalPath!, TextureRole.Normal);
+        var glowTex = string.IsNullOrWhiteSpace(def.GlowPath) ? null
+            : sharedTextureLoader(def.GlowPath!, TextureRole.Glow);
+        var glowTint = Fo4OpenPbrMath.GlowTint(def);
+        bool glowTinted = false;
+        var glow = glowTex == null ? null
+            : Fo4OpenPbrSlots.EmissionMaskFor(def.GlowPath!, glowTex, glowTint, outDirRes, outDirAbs, out glowTinted);
+        var ssDds = string.IsNullOrWhiteSpace(def.SmoothSpecPath) ? null
+            : TextureService.ResolveDdsPath(resolvedNifPath, def.SmoothSpecPath!, dataRoot);
+        var cube = bakes is { HasCube: true } ? bakes : null;
+        var slots = ssDds == null ? null : OpenPbrSlotsFor(def, ssDds, cube, outDirRes, outDirAbs);
+        var hazeRetro = ssDds != null && SpecularHazeRetroRuleTable.HasRule(def.MaterialPath, def.AlbedoPath)
+            ? Fo4OpenPbrSlots.HazeRetroFor(def.SmoothSpecPath!, ssDds, outDirRes, outDirAbs) : null;
+
+        bool fromCube = slots is { Tinted: true };
+        float cubeScale = fromCube ? Fo4OpenPbrMath.CubeScale(cube!.SpecularScale, specularOptions.CubeScale, out _, cube.OwnPeak) : 1f;
+        var surface = Fo4OpenPbrSurface.Map(def, new Fo4OpenPbrBoundTextures(albedo, paletteDerived, normal, glow,
+            slots?.Rmos, slots?.SpecularColorIor, cubeScale, ssDds != null, fromCube, glowTinted ? glowTint : null, glass, slots?.Packing ?? default, cubeBake != null || glass != null,
+            hazeRetro), specularOptions,
+            out _, out _);
+        if (!SkinScatterBake.Apply(surface, def, skinTint, cubeBake != null, resolvedNifPath, outDirRes, outDirAbs, dataRoot, faceLayers, shapeKey))
+            SkinSubsurfaceDefaults.TryBind(surface, def, out _);
+        var material = OpenPbrMaterialFactory.Build(surface);
+        if (material != null) Fo4OpenPbrSurface.Tag(material, def, surface, glass);
+        return material;
+    }
+
+    private static Fo4OpenPbrSlotTextures? OpenPbrSlotsFor(Fo4MaterialDef def, string ssDds, CubemapBake.ShapeBakes? cube,
+        string outDirRes, string outDirAbs)
+    {
+        var tint = cube?.Specular;
+        Fo4OpenPbrSlotPaths? Pack(bool repack)
+        {
+            using var smoothSpec = DdsImage.LoadDecompressed(ssDds);
+            if (smoothSpec != null)
+                return Fo4OpenPbrSlots.GetOrCreate(def.SmoothSpecPath!, smoothSpec, def.Smoothness, tint?.Pixels,
+                    tint?.Width ?? 0, tint?.Height ?? 0, tint == null ? 1f : cube!.SpecularScale, outDirRes, outDirAbs, repack,
+                    cacheFailure: true);
+            GD.PrintErr($"NifSkinConverter: could not decode {ssDds}; '{def.SmoothSpecPath}' left untextured");
+            return null;
+        }
+
+        var paths = Pack(repack: false);
+        var slots = Fo4OpenPbrSlots.Load(paths);
+        if (slots != null || paths == null) return slots;
+        slots = Fo4OpenPbrSlots.Load(Pack(repack: true));
+        if (slots == null) Fo4OpenPbrSlots.CountLoadFailure();
+        return slots;
+    }
+}
