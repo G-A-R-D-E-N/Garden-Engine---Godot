@@ -1,0 +1,49 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <Import Project="..\..\opencw\native\radicle\bin\Radicle.props" Condition="Exists('..\..\opencw\native\radicle\bin\Radicle.props')" />
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.12.0" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="4.0.1" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../opencw/OpenCw.Ui/OpenCw.Ui.csproj" />
+    <ProjectReference Include="../../opencw/OpenCw.Papyrus/OpenCw.Papyrus.csproj" />
+    <ProjectReference Include="../../opencw/OpenCw.Dialogue/OpenCw.Dialogue.csproj" />
+    <ProjectReference Include="../../opencw/OpenCw.Simulation/OpenCw.Simulation.csproj" />
+    <Compile Include="../../opencw/scripts/Player/MovementSpeeds.cs" Link="Player/MovementSpeeds.cs" />
+    <Compile Include="../../opencw/scripts/Actors/Packages/PackageConditionValues.cs" Link="Conditions/PackageConditionValues.cs" />
+    <Compile Include="../../opencw/scripts/Actors/Primitives/NpcFacts.cs" Link="Conditions/NpcFacts.cs" />
+    <Compile Include="../../opencw/scripts/Actors/Primitives/NpcClipRoles.cs" Link="Actors/NpcClipRoles.cs" Condition="Exists('../../opencw/scripts/Actors/Primitives/NpcClipRoles.cs')" />
+    <Compile Include="../../opencw/Services/Assets/Hkx/NpcHeadParts.cs" Link="Actors/NpcHeadParts.cs" Condition="Exists('../../opencw/Services/Assets/Hkx/NpcHeadParts.cs')" />
+    <Compile Include="../../opencw/Services/Gameplay/Dialogue/DialogueConversation.cs" Link="Dialogue/DialogueConversation.cs" />
+    <Compile Include="../../opencw/Services/Gameplay/Dialogue/SceneRuntimeStarter.cs" Link="Dialogue/SceneRuntimeStarter.cs" />
+    <Compile Include="../../opencw/OpenCw.Pipeline/Records/RecordVocabulary.cs" Link="Records/RecordVocabulary.cs" />
+    <Compile Include="../Shared/RepoPaths.cs" Link="Shared/RepoPaths.cs" Condition="Exists('../Shared/RepoPaths.cs')" />
+    <Compile Include="../../opencw/Services/Gameplay/Interaction/PapyrusServices/PlayerControlLock.cs" Link="Play/PlayerControlLock.cs" Condition="Exists('../../opencw/Services/Gameplay/Interaction/PapyrusServices/PlayerControlLock.cs')" />
+    <Compile Include="../../opencw/Services/Gameplay/Interaction/PapyrusServices/LiveInputLayerService.cs" Link="Play/LiveInputLayerService.cs" />
+    <Compile Include="../../opencw/Services/Gameplay/Interaction/PapyrusServices/PapyrusServiceComposition.cs" Link="Play/PapyrusServiceComposition.cs" />
+    <Compile Include="../../opencw/Services/Gameplay/Interaction/PapyrusServices/LiveAudioVisualSink.cs" Link="Play/LiveAudioVisualSink.cs" />
+    <Compile Include="../../opencw/Services/Gameplay/Interaction/PapyrusServices/LiveActorPresentation.cs" Link="Play/LiveActorPresentation.cs" />
+    <Compile Include="../../opencw/Services/Gameplay/Interaction/ImageSpace/ImageSpaceModifierModels.cs" Link="Play/ImageSpaceModifierModels.cs" Condition="Exists('../../opencw/Services/Gameplay/Interaction/ImageSpace/ImageSpaceModifierModels.cs')" />
+    <Compile Include="../../opencw/Services/Gameplay/Interaction/ImageSpace/ImageSpaceCrossFadeTrack.cs" Link="Play/ImageSpaceCrossFadeTrack.cs" Condition="Exists('../../opencw/Services/Gameplay/Interaction/ImageSpace/ImageSpaceCrossFadeTrack.cs')" />
+    <Compile Include="../../opencw/Services/Gameplay/Interaction/ImageSpace/ImageSpaceModifierBlender.cs" Link="Play/ImageSpaceModifierBlender.cs" Condition="Exists('../../opencw/Services/Gameplay/Interaction/ImageSpace/ImageSpaceModifierBlender.cs')" />
+    <Compile Include="../../opencw/Services/Gameplay/Interaction/StartupRuntimeHooks.cs" Link="Play/StartupRuntimeHooks.cs" Condition="Exists('../../opencw/Services/Gameplay/Interaction/StartupRuntimeHooks.cs')" />
+    <Compile Include="../../opencw/scripts/Session/PapyrusPresentationBridge.cs" Link="Play/PapyrusPresentationBridge.cs" Condition="Exists('../../opencw/scripts/Session/PapyrusPresentationBridge.cs')" />
+    <Compile Include="../../opencw/OpenCw.Pipeline/Terrain/Srgb.cs" Link="Terrain/Srgb.cs" />
+    <Compile Include="../../opencw/OpenCw.Pipeline/Terrain/TerrainLodConstants.cs" Link="Terrain/TerrainLodConstants.cs" />
+    <Compile Include="../../opencw/Services/Worldspace/Terrain/Textures/LodTextureDds.cs" Link="Terrain/LodTextureDds.cs" />
+    <Compile Include="../../opencw/Services/Rendering/Hlod/LodTextureDds.Decode.Door.cs" Link="Terrain/LodTextureDds.Decode.Door.cs" />
+    <Compile Include="../../opencw/Services/Worldspace/Terrain/Lod/TerrainLodPartial.cs" Link="Terrain/TerrainLodPartial.cs" />
+    <Compile Include="../../opencw/Services/Rendering/Lighting/Quality/GraphicsOptions.cs" Link="Graphics/GraphicsOptions.cs" Condition="Exists('../../opencw/Services/Rendering/Lighting/Quality/GraphicsOptions.cs')" />
+    <None Include="../../opencw/native/radicle/bin/*radicle.dll;../../opencw/native/radicle/bin/libradicle*.so" Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Remove="Gameplay/MainframeSceneFlowTests.cs" Condition="!Exists('../../opencw/OpenCw.Simulation/Interaction/PlayTravelRouter.cs') Or !Exists('../Shared/RepoPaths.cs')" />
+  </ItemGroup>
+</Project>

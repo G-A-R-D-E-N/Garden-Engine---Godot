@@ -1,0 +1,263 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using OpenCommonwealth.Services.Ui.Dialogs;
+using Radicle.Interop;
+
+namespace OpenCommonwealth.Services.Dialogue;
+
+public sealed class DialogueConversation
+{
+    public const int TradeSlot = 3;
+    public const byte PlayerCategory = 0;
+    public const byte MiscCategory = 7;
+    public const ushort EndRunningSceneFlag = 0x40;
+    public const string GreetingCode = "GREE";
+    public const string HelloCode = "HELO";
+    public const string PlayerSpeakerName = "Player";
+    public const string BarterKey = "$TRADE";
+    public const string CommandKey = "$WNPC_Command";
+
+    private static readonly int[] TopicSlots = [0, 2, 3];
+
+    private readonly FormKey _npc;
+    private readonly IDialogueRecords _records;
+    private readonly bool _offersTrade;
+    private readonly bool _offersCommand;
+    private readonly string _speaker;
+    private readonly FormKey? _voiceType;
+    private List<DialogueTopicData> _topics;
+    private bool _topicsFresh;
+    private readonly HashSet<FormKey> _said = new();
+    private readonly Dictionary<string, Func<int, DialogueNode?>> _next = new();
+    private readonly DialogueEffectTracker _effects;
+    private readonly DialogueSceneFlow _sceneFlow;
+    private readonly FormKey? _reference;
+    private readonly Dictionary<string, DialogueInfoData> _pendingBegin = new();
+    private readonly Dictionary<string, (DialogueInfoData Info, DialogueMenuHolder Holder)> _pendingEnd = new();
+    private int _serial;
+
+    private sealed record HubOption(DialogueTopicData Topic, DialogueInfoData Info, string Text);
+
+    public DialogueConversation(FormKey npc, IDialogueRecords records, bool offersTrade = false, bool offersCommand = false,
+        IDialogueEffects? effects = null, ISceneStarter? scenes = null, FormKey? reference = null)
+    {
+        ArgumentNullException.ThrowIfNull(records);
+        _npc = npc;
+        _reference = reference;
+        _records = records;
+        _offersTrade = offersTrade;
+        _offersCommand = offersCommand;
+        _effects = new DialogueEffectTracker(effects);
+        _sceneFlow = new DialogueSceneFlow(
+            npc,
+            reference,
+            records,
+            scenes,
+            _effects,
+            () => Trace,
+            EndRunningSceneFlag,
+            new DialogueSceneCallbacks(FirstSpoken, Speak, Silent, Hub));
+        _speaker = records.SpeakerName(npc);
+        _voiceType = records.VoiceType(npc);
+        _topics = records.Topics(npc, reference).ToList();
+        _topicsFresh = true;
+        Trace?.Invoke($"npc={npc} speaker='{_speaker}' voiceType={(_voiceType is { } voice ? voice.ToString() : "none")} indexedTopics={_topics.Count} offersTrade={_offersTrade} offersCommand={_offersCommand}");
+        First = Opening();
+    }
+
+    public DialogueNode First { get; }
+
+    public bool IsBarkOnly { get; private set; }
+
+    public static bool HasPlayerChoices(IReadOnlyList<DialogueChoice> choices) =>
+        choices.Any(c => c.Kind != DialogueChoiceKind.Exit);
+
+    public List<(FormKey Info, EffectOutcome Outcome)> EffectLog => _effects.EffectLog;
+
+    public event Action<FormKey, EffectOutcome>? EffectReported
+    {
+        add => _effects.EffectReported += value;
+        remove => _effects.EffectReported -= value;
+    }
+
+    public static Action<string>? Trace { get; set; }
+
+    public DialogueNode? Next(string nodeId, int slot)
+    {
+        NodeFinished(nodeId);
+        return _next.TryGetValue(nodeId, out var pick) ? pick(slot) : null;
+    }
+
+    public void NodeStarted(string nodeId)
+    {
+        _topicsFresh = false;
+        if (!_pendingBegin.Remove(nodeId, out var info))
+            return;
+        _effects.Run(info, false, Trace);
+        if (info.Info.StartScene is { } sceneKey && _effects.MarkSceneStarted(sceneKey))
+            _effects.Log(info.Key, _sceneFlow.StartScene(sceneKey), Trace);
+    }
+
+    public void NodeFinished(string nodeId)
+    {
+        _topicsFresh = false;
+        if (_pendingEnd.Remove(nodeId, out var pending))
+        {
+            _effects.Run(pending.Info, true, Trace);
+            try
+            {
+                pending.Holder.Refresh();
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                _effects.Log(pending.Info.Key, DialogueEffectTracker.Failed("menu-rebuild", ex), Trace);
+            }
+        }
+        _sceneFlow.FinishNode(nodeId);
+    }
+
+    public void Close() => _sceneFlow.Close();
+
+    private bool Ok(DialogueInfoData info) => _records.Eligible(_npc, _reference, info);
+
+    public static IReadOnlyList<DialogueInfoData> InChainOrder(IReadOnlyList<DialogueInfoData> infos)
+    {
+        var inTopic = infos.Select(i => i.Key).ToHashSet();
+        var placed = new HashSet<FormKey>();
+        var result = new List<DialogueInfoData>(infos.Count);
+        var rest = infos.ToList();
+        while (rest.Count > 0)
+        {
+            var ready = rest.Where(i => i.Info.PreviousInfo is not { } prev || !inTopic.Contains(prev) || placed.Contains(prev)).ToList();
+            if (ready.Count == 0)
+                ready = rest.ToList();
+            foreach (var info in ready)
+            {
+                placed.Add(info.Key);
+                result.Add(info);
+                rest.Remove(info);
+            }
+        }
+        return result;
+    }
+
+    private DialogueNode Opening()
+    {
+        var greeting = Greeting(GreetingCode) ?? Greeting(HelloCode);
+        if (greeting is null) return Silent(Hub());
+        var node = Speak(greeting, Hub, out var endMenu);
+        IsBarkOnly = Spoken(greeting).Count == 1 && greeting.Info.StartScene is null && !HasPlayerChoices(endMenu.Choices);
+        return node;
+    }
+
+    private DialogueInfoData? Greeting(string code) =>
+        Ranked(t => t.Category == MiscCategory && t.Subtype == code).Select(t => FirstSpoken(t)).FirstOrDefault(i => i is not null);
+
+    private IEnumerable<DialogueTopicData> Ranked(Func<DialogueTopicData, bool> keep) =>
+        _topics.Where(keep).Select((t, i) => (t, i)).OrderByDescending(x => x.t.Priority).ThenBy(x => x.i).Select(x => x.t);
+
+    private DialogueInfoData? FirstSpoken(DialogueTopicData topic)
+    {
+        DialogueInfoData? found = null;
+        int rejected = 0;
+        var samples = new List<string>();
+        foreach (var info in InChainOrder(topic.Infos))
+        {
+            if (Spoken(info).Count == 0)
+                continue;
+            if (Ok(info))
+            {
+                found = info;
+                break;
+            }
+            rejected++;
+            if (Trace is not null && samples.Count < 12)
+                samples.Add($"{info.Key}: {_records.WhyNot(_npc, _reference, info)}");
+        }
+        Trace?.Invoke($"topic {topic.Key} cat={topic.Category} sub={topic.Subtype} name='{topic.Name}' infos={topic.Infos.Count} eligible={(found is null ? "none" : found.Key.ToString())} rejected={rejected}{(samples.Count == 0 ? "" : " rejections=[" + string.Join("; ", samples) + "]")}");
+        return found;
+    }
+
+    private static IReadOnlyList<int> Spoken(DialogueInfoData info) =>
+        Enumerable.Range(0, Math.Min(info.Info.Responses.Count, info.Texts.Count)).Where(i => !string.IsNullOrWhiteSpace(info.Texts[i])).ToList();
+
+    private DialogueChoiceMenu Hub()
+    {
+        if (_topicsFresh) _topicsFresh = false;
+        else _topics = _records.Topics(_npc, _reference).ToList();
+        bool trade = _offersTrade, command = _offersCommand;
+        int extras = (trade ? 1 : 0) + (command ? 1 : 0);
+        var options = Ranked(t => t.Category == PlayerCategory)
+            .Select(t => (Topic: t, Info: FirstSpoken(t)))
+            .Select(x => (x.Topic, x.Info, Text: string.IsNullOrWhiteSpace(x.Info?.Prompt) ? x.Topic.Name : x.Info!.Prompt))
+            .Where(x => x.Info is not null && !string.IsNullOrWhiteSpace(x.Text))
+            .Select(x => new HubOption(x.Topic, x.Info!, x.Text!))
+            .OrderBy(o => _said.Contains(o.Topic.Key))
+            .Take(TopicSlots.Length - extras)
+            .ToList();
+        var choices = options.Select((o, i) => new DialogueChoice(o.Text, Used: _said.Contains(o.Topic.Key), Slot: TopicSlots[i])).ToList();
+        if (command)
+            choices.Add(new DialogueChoice(CommandKey, Kind: DialogueChoiceKind.Command, Slot: TopicSlots[^extras]));
+        if (trade)
+            choices.Add(new DialogueChoice(BarterKey, Kind: DialogueChoiceKind.Trade, Slot: TradeSlot));
+        return new DialogueChoiceMenu(choices, slot =>
+        {
+            int index = Array.IndexOf(TopicSlots, slot);
+            if (index < 0 || index >= options.Count)
+                return null;
+            _said.Add(options[index].Topic.Key);
+            return Speak(options[index].Info, Hub);
+        });
+    }
+
+    private DialogueNode Silent(DialogueChoiceMenu menu)
+    {
+        string id = NextId("hub");
+        _next[id] = menu.Pick;
+        _sceneFlow.TrackSilent(id, menu);
+        return new DialogueNode(id, _speaker, "", menu.Choices, 0, true) { AutoAdvance = true };
+    }
+
+    private DialogueNode Speak(DialogueInfoData info, Func<DialogueChoiceMenu> after) => Speak(info, after, out _);
+
+    private DialogueNode Speak(DialogueInfoData info, Func<DialogueChoiceMenu> after, out DialogueChoiceMenu endMenu)
+    {
+        var spoken = Spoken(info);
+        Trace?.Invoke($"say info={info.Key} quest={info.Quest} startScene={info.Info.StartScene} lines={spoken.Count} result={info.Result}");
+        Func<DialogueChoiceMenu> factory = info.Info.StartScene is { } sceneKey && !_sceneFlow.EndsRunningScene(info) && !_sceneFlow.RunsItself(sceneKey)
+            ? () => _sceneFlow.SceneMenu(info, sceneKey) ?? after() with { EndsScene = sceneKey }
+            : after;
+        var holder = new DialogueMenuHolder(factory);
+        endMenu = holder.Current;
+        string speaker = info.PlayerSpoken ? PlayerSpeakerName : _speaker;
+        var voiceType = info.PlayerSpoken ? null : _voiceType;
+        var nodes = new List<DialogueNode>(spoken.Count);
+        for (int n = 0; n < spoken.Count; n++)
+        {
+            var response = info.Info.Responses[spoken[n]];
+            string id = NextId(info.Key.LocalId.ToString("X8"));
+            bool last = n == spoken.Count - 1;
+            IReadOnlyList<DialogueChoice> choices = last ? holder.Current.Choices : [];
+            nodes.Add(new DialogueNode(id, speaker, info.Texts[spoken[n]]!, choices, 0, true, true)
+            {
+                Voice = new VoiceRef(info.Key, response.Number, voiceType, info.PlayerSpoken, info.Info.SharedInfo),
+                ChoicesAfterFinish = last ? () => holder.Current.Choices : null,
+                AutoAdvance = true,
+            });
+            if (n > 0)
+            {
+                var self = nodes[n];
+                _next[nodes[n - 1].Id] = _ => self;
+            }
+        }
+        _next[nodes[^1].Id] = slot => holder.Current.Pick(slot);
+        _sceneFlow.TrackSpoken(nodes[^1].Id, holder, info.Key);
+        _pendingEnd[nodes[^1].Id] = (info, holder);
+        if (info.Result is { Any: true } || info.Info.StartScene is not null)
+            _pendingBegin[nodes[0].Id] = info;
+        return nodes[0];
+    }
+
+    private string NextId(string stem) => $"{stem}.{_serial++}";
+}

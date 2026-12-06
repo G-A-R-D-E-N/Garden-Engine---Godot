@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>OpenCommonwealth.Core</RootNamespace>
+    <AssemblyName>OpenCw.Core</AssemblyName>
+    <IsPackable>false</IsPackable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <!--
+      The naming rules below fire on public API names that predate this project gate:
+      CliOptionSet<TState>.Int/Double/Float/String and EngineValueKind.Int/Float/String
+      (CA1720), InputLayerFlags and DelayedActivationQueue (CA1711), static helpers on
+      CliOptionSet<TState> (CA1000) and IActivationHandler.Handles (CA1716). Renaming them
+      is a separate cross-project API change, so they stay warnings here instead of errors.
+    -->
+    <WarningsNotAsErrors>CA1000;CA1711;CA1716;CA1720</WarningsNotAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+    <ProjectReference Include="..\OpenCw.Generators\OpenCw.Generators.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+  </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="Physics/walk_through_models.tsv" />
+    <EmbeddedResource Include="Physics/walk_through_keep_refs.tsv" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="OpenCommonwealth" />
+    <InternalsVisibleTo Include="OpenCw.Papyrus.Tests" />
+    <InternalsVisibleTo Include="OpenCw.Ui.Tests" />
+    <InternalsVisibleTo Include="OpenCw.Winding.Tests" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>OpenCommonwealth</RootNamespace>
+    <AssemblyName>OpenCw.Ui</AssemblyName>
+    <IsPackable>false</IsPackable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <Import Project="..\native\radicle\bin\Radicle.props" Condition="Exists('..\native\radicle\bin\Radicle.props')" />
+  <ItemGroup>
+    <ProjectReference Include="$(RadicleSourceDir)/Radicle/bindings/csharp/Radicle.Interop/Radicle.Interop.csproj" />
+    <ProjectReference Include="..\OpenCw.Core\OpenCw.Core.csproj" />
+    <ProjectReference Include="..\OpenCw.Generators\OpenCw.Generators.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\OpenCw.Papyrus\OpenCw.Papyrus.csproj" />
+    <ProjectReference Include="..\OpenCw.Simulation\OpenCw.Simulation.csproj" />
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+  </ItemGroup>
+  <Target Name="RequireRadicle" BeforeTargets="ResolveProjectReferences" Condition="'$(RadicleSourceDir)' == ''">
+    <Error Text="Radicle is not built. Build native/radicle first so Radicle.props exists." />
+  </Target>
+  <ItemGroup>
+    <InternalsVisibleTo Include="OpenCw.Ui.Tests" />
+    <InternalsVisibleTo Include="OpenCommonwealth" />
+    <InternalsVisibleTo Include="OpenCw.Winding.Tests" />
+  </ItemGroup>
+</Project>
