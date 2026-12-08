@@ -23,15 +23,12 @@ jobs:
       - name: Mint GitHub App token (optional, avoids personal PAT rate limit)
         id: app_token
         continue-on-error: true
-        if: ${{ vars.CI_APP_ID != '' }}
+        if: ${{ vars.USE_CI_APP_TOKEN == 'true' && vars.CI_APP_ID != '' }}
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
         with:
           app-id: ${{ vars.CI_APP_ID }}
           private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
           owner: G-A-R-D-E-N
-          repositories: |
-            Garden-Engine
-            Garden-Engine---Godot
       - name: Fetch the sync script from the first integration branch that has it
         env:
           TOKEN: ${{ steps.app_token.outputs.token || secrets.GE_PUBLIC_CI_TOKEN }}
