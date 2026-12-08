@@ -22,6 +22,7 @@ jobs:
     steps:
       - name: Mint GitHub App token (optional, avoids personal PAT rate limit)
         id: app_token
+        continue-on-error: true
         if: ${{ vars.CI_APP_ID != '' }}
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
         with:
