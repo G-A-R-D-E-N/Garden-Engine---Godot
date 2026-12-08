@@ -36,14 +36,20 @@ jobs:
           PAT_TOK: ${{ secrets.GE_PUBLIC_CI_TOKEN }}
         run: |
           tok="$PAT_TOK"
-          if [ -n "$APP_TOK" ]; then
-            rem=$(curl -fsSL -H "Authorization: Bearer $APP_TOK" -H "Accept: application/vnd.github+json" https://api.github.com/rate_limit | jq -r '.resources.core.remaining // 0' 2>/dev/null || echo 0)
-            echo "GitHub App core rate limit remaining: $rem"
-            if [ "${rem:-0}" -ge 100 ]; then
+          pat_rem=0
+          if [ -n "$PAT_TOK" ]; then
+            pat_rem=$(curl -fsSL -H "Authorization: Bearer $PAT_TOK" -H "Accept: application/vnd.github+json" https://api.github.com/rate_limit | jq -r '.resources.core.remaining // 0' 2>/dev/null || echo 0)
+            echo "PAT core rate limit remaining: $pat_rem"
+          fi
+          if [ "${pat_rem:-0}" -ge 100 ]; then
+            tok="$PAT_TOK"
+            echo "Using PAT (preserving GitHub App quota for PR-Review-System)"
+          elif [ -n "$APP_TOK" ]; then
+            app_rem=$(curl -fsSL -H "Authorization: Bearer $APP_TOK" -H "Accept: application/vnd.github+json" https://api.github.com/rate_limit | jq -r '.resources.core.remaining // 0' 2>/dev/null || echo 0)
+            echo "PAT quota low ($pat_rem); GitHub App core rate limit remaining: $app_rem"
+            if [ "${app_rem:-0}" -ge "${pat_rem:-0}" ]; then
               tok="$APP_TOK"
-              echo "Using GitHub App token"
-            else
-              echo "GitHub App quota low ($rem); failing over to PAT"
+              echo "Failing over to GitHub App token"
             fi
           fi
           echo "::add-mask::$tok"
