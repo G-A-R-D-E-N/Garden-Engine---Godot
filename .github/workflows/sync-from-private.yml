@@ -29,9 +29,28 @@ jobs:
           app-id: ${{ vars.CI_APP_ID }}
           private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
           owner: G-A-R-D-E-N
+      - name: Pick token with available rate limit (App first, PAT failover)
+        id: pick_token
+        env:
+          APP_TOK: ${{ steps.app_token.outputs.token }}
+          PAT_TOK: ${{ secrets.GE_PUBLIC_CI_TOKEN }}
+        run: |
+          tok="$PAT_TOK"
+          if [ -n "$APP_TOK" ]; then
+            rem=$(curl -fsSL -H "Authorization: Bearer $APP_TOK" -H "Accept: application/vnd.github+json" https://api.github.com/rate_limit | jq -r '.resources.core.remaining // 0' 2>/dev/null || echo 0)
+            echo "GitHub App core rate limit remaining: $rem"
+            if [ "${rem:-0}" -ge 100 ]; then
+              tok="$APP_TOK"
+              echo "Using GitHub App token"
+            else
+              echo "GitHub App quota low ($rem); failing over to PAT"
+            fi
+          fi
+          echo "::add-mask::$tok"
+          echo "token=$tok" >> "$GITHUB_OUTPUT"
       - name: Fetch the sync script from the first integration branch that has it
         env:
-          TOKEN: ${{ steps.app_token.outputs.token || secrets.GE_PUBLIC_CI_TOKEN }}
+          TOKEN: ${{ steps.pick_token.outputs.token }}
         run: |
           set -euo pipefail
           export GIT_TERMINAL_PROMPT=0
@@ -62,5 +81,5 @@ jobs:
 
       - name: Export, check and report
         env:
-          TOKEN: ${{ steps.app_token.outputs.token || secrets.GE_PUBLIC_CI_TOKEN }}
+          TOKEN: ${{ steps.pick_token.outputs.token }}
         run: python3 -I -B private/.github/public-ci/sync-from-private.py
