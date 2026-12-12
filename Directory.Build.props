@@ -1,0 +1,23 @@
+<Project>
+  <PropertyGroup>
+    <Company>G-A-R-D-E-N</Company>
+    <Product>GardenEngine / OpenCommonwealth</Product>
+    <Copyright>Copyright (c) G-A-R-D-E-N</Copyright>
+    <Deterministic>true</Deterministic>
+    <LangVersion>latest</LangVersion>
+  </PropertyGroup>
+  <PropertyGroup>
+    <GardenProbesDir>$(MSBuildThisFileDirectory)opencw\probes\OpenCw.Probes\</GardenProbesDir>
+    <GardenProbesDir Condition="'$(GARDEN_PROBES_DIR)' != ''">$([MSBuild]::EnsureTrailingSlash('$(GARDEN_PROBES_DIR)'))</GardenProbesDir>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'OpenCw.Core' Or '$(MSBuildProjectName)' == 'OpenCw.Simulation' Or '$(MSBuildProjectName)' == 'OpenCw.Ui' Or '$(MSBuildProjectName)' == 'OpenCw.Papyrus'">
+    <AnalysisLevel>latest-recommended</AnalysisLevel>
+  </PropertyGroup>
+  <ItemGroup Condition="('$(MSBuildProjectName)' == 'OpenCw.Core' Or '$(MSBuildProjectName)' == 'OpenCw.Simulation' Or '$(MSBuildProjectName)' == 'OpenCw.Ui' Or '$(MSBuildProjectName)' == 'OpenCw.Papyrus') And Exists('$(MSBuildThisFileDirectory)BannedSymbols.txt')">
+    <PackageReference Include="Microsoft.CodeAnalysis.BannedApiAnalyzers" Version="5.6.0" PrivateAssets="all" />
+    <AdditionalFiles Include="$(MSBuildThisFileDirectory)BannedSymbols.txt" />
+  </ItemGroup>
+  <ItemGroup>
+    <AssemblyMetadata Include="GardenEngineOrigin" Value="ge-origin-8f4c2a91-5d3b-4e7a-9c10-2b6f8a4d3e71" />
+  </ItemGroup>
+</Project>

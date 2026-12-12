@@ -1,0 +1,148 @@
+using System;
+using System.Collections.Generic;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+namespace OpenCommonwealth.Services;
+
+public sealed record NpcActorState(
+    string RefKey, string BaseKey,
+    double X, double Y, double Z,
+    double Qx, double Qy, double Qz, double Qw,
+    bool Enabled, bool Alive, float? Health = null, string Life = "")
+{
+    public string Life { get; init; } = Life.Length == 0 ? (Alive ? NpcLife.Alive : NpcLife.Dead) : Life;
+}
+
+// Invariant: the values are the ActorLife member names; NpcActorStates parses them back with Enum.TryParse.
+public static class NpcLife
+{
+    public const string Alive = "Alive";
+    public const string EssentialDown = "EssentialDown";
+    public const string Dead = "Dead";
+
+    public static bool IsKnown(string life) => life is Alive or EssentialDown or Dead;
+}
+
+public static class NpcActorStateFile
+{
+    public const int CurrentVersion = 2;
+
+    private static readonly JsonSerializerOptions IndentedOptions = new() { WriteIndented = true };
+
+    private static readonly IReadOnlyDictionary<int, Func<JsonObject, JsonObject>> Upgrades = new Dictionary<int, Func<JsonObject, JsonObject>>
+    {
+        [1] = AddLife,
+    };
+
+    private static JsonObject AddLife(JsonObject root)
+    {
+        if (root["actors"] is JsonArray entries)
+            foreach (var node in entries)
+                if (node is JsonObject entry)
+                    entry["life"] = entry["alive"] is JsonValue alive && alive.TryGetValue<bool>(out var flag) && !flag ? NpcLife.Dead : NpcLife.Alive;
+        return root;
+    }
+
+    public static string Serialize(IEnumerable<NpcActorState> actors)
+    {
+        var list = new List<NpcActorState>(actors);
+        list.Sort(static (a, b) => StringComparer.Ordinal.Compare(a.RefKey, b.RefKey));
+        for (int i = 1; i < list.Count; i++)
+            if (string.Equals(list[i - 1].RefKey, list[i].RefKey, StringComparison.Ordinal))
+                throw new FormatException("two actor states name the same reference");
+        var array = new JsonArray();
+        for (int i = 0; i < list.Count; i++)
+        {
+            var actor = list[i];
+            if (actor.RefKey.Length == 0 || actor.BaseKey.Length == 0) throw new FormatException("an actor state needs a reference key and a base key");
+            if (!AllFinite(actor)) throw new FormatException($"actor {actor.RefKey} has a non-finite position or rotation");
+            Validate(actor.Life, actor.Alive, actor.Health, actor.RefKey);
+            var item = new JsonObject
+            {
+                ["ref"] = actor.RefKey,
+                ["base"] = actor.BaseKey,
+                ["position"] = new JsonArray(actor.X, actor.Y, actor.Z),
+                ["rotation"] = new JsonArray(actor.Qx, actor.Qy, actor.Qz, actor.Qw),
+                ["enabled"] = actor.Enabled,
+                ["alive"] = actor.Alive,
+                ["life"] = actor.Life,
+            };
+            if (actor.Health is { } health) item["health"] = health;
+            array.Add(item);
+        }
+        var root = new JsonObject { ["version"] = CurrentVersion, ["actors"] = array };
+        return root.ToJsonString(IndentedOptions);
+    }
+
+    private static bool AllFinite(NpcActorState actor) =>
+        double.IsFinite(actor.X) && double.IsFinite(actor.Y) && double.IsFinite(actor.Z)
+        && double.IsFinite(actor.Qx) && double.IsFinite(actor.Qy) && double.IsFinite(actor.Qz) && double.IsFinite(actor.Qw);
+
+    public static IReadOnlyList<NpcActorState> Deserialize(string json) => Deserialize(json, CurrentVersion, Upgrades);
+
+    public static IReadOnlyList<NpcActorState> Deserialize(string json, int current, IReadOnlyDictionary<int, Func<JsonObject, JsonObject>> upgrades)
+    {
+        JsonObject root;
+        var options = new JsonDocumentOptions { AllowDuplicateProperties = false };
+        try
+        {
+            using (JsonDocument.Parse(json, options)) { }
+            root = JsonNode.Parse(json, documentOptions: options) as JsonObject ?? throw new FormatException("the actor state must be a JSON object");
+        }
+        catch (Exception error) when (error is JsonException or ArgumentException) { throw new FormatException("the actor state is not valid JSON", error); }
+
+        int version = root["version"] is JsonValue v && v.TryGetValue<int>(out var number) ? number : throw new FormatException("the actor state needs an integer version");
+        if (version < 1 || version > current) throw new FormatException($"unsupported actor state version {version}");
+        for (; version < current; version++)
+            root = upgrades.TryGetValue(version, out var step) ? step(root) : throw new FormatException($"no upgrade from actor state version {version}");
+
+        if (root["actors"] is not JsonArray entries) throw new FormatException("the actor state needs an actors array");
+        var actors = new List<NpcActorState>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var node in entries)
+        {
+            if (node is not JsonObject entry) throw new FormatException("an actor state must be an object");
+            var position = Numbers(entry, "position", 3);
+            var rotation = Numbers(entry, "rotation", 4);
+            var alive = Flag(entry, "alive");
+            var life = Text(entry, "life");
+            var health = Health(entry);
+            Validate(life, alive, health, Text(entry, "ref"));
+            var actor = new NpcActorState(Text(entry, "ref"), Text(entry, "base"), position[0], position[1], position[2],
+                rotation[0], rotation[1], rotation[2], rotation[3], Flag(entry, "enabled"), alive, health, life);
+            if (!seen.Add(actor.RefKey)) throw new FormatException($"actor {actor.RefKey} appears twice");
+            actors.Add(actor);
+        }
+        return actors;
+    }
+
+    private static void Validate(string life, bool alive, float? health, string refKey)
+    {
+        if (!NpcLife.IsKnown(life)) throw new FormatException($"actor {refKey} has an unknown life '{life}'");
+        if (alive != (life != NpcLife.Dead)) throw new FormatException($"actor {refKey} has alive={alive} but life '{life}'");
+        if (health is { } value && (!float.IsFinite(value) || value < 0f || (value == 0f && life != NpcLife.Dead))) throw new FormatException($"actor {refKey} has a health that is not a finite number above zero (zero only when dead)");
+    }
+
+    private static float? Health(JsonObject entry)
+    {
+        if (entry["health"] is null) return null;
+        return entry["health"] is JsonValue value && value.TryGetValue<float>(out var health) ? health : throw new FormatException("an actor's 'health' must be a number");
+    }
+
+    private static string Text(JsonObject entry, string name) =>
+        entry[name] is JsonValue value && value.TryGetValue<string>(out var text) && text.Length > 0 ? text : throw new FormatException($"an actor needs a non-empty text '{name}'");
+
+    private static bool Flag(JsonObject entry, string name) =>
+        entry[name] is JsonValue value && value.TryGetValue<bool>(out var flag) ? flag : throw new FormatException($"an actor needs a true or false '{name}'");
+
+    private static double[] Numbers(JsonObject entry, string name, int count)
+    {
+        if (entry[name] is not JsonArray array || array.Count != count) throw new FormatException($"an actor needs {count} numbers in '{name}'");
+        var values = new double[count];
+        for (int i = 0; i < count; i++)
+            values[i] = array[i] is JsonValue value && value.TryGetValue<double>(out var number) && double.IsFinite(number)
+                ? number : throw new FormatException($"'{name}' must hold finite numbers");
+        return values;
+    }
+}

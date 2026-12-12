@@ -1,0 +1,304 @@
+using System.Collections.Generic;
+using System;
+
+namespace OpenCommonwealth.Services.Ui.Hud;
+
+public sealed class HudState
+{
+    public const double DamageFlashSeconds = 0.6;
+    public const double ObjectiveBannerSeconds = 6;
+    public const double ActionPointsDimDelaySeconds = 2;
+    public const double ActionPointsDimAlpha = 0.5;
+
+    private readonly List<CompassMarker> _markers = new();
+    private bool _healthKnown;
+    private double _flashTime;
+    private double _flashIntensity;
+    private double _bannerTime;
+    private double _apIdle;
+    private readonly HashSet<int> _hideTokens = new();
+    private bool _forceHidden;
+    private int _lastHideToken;
+
+    public HudSettings Settings { get; } = new();
+
+    public HudInstruments Instruments { get; } = new();
+
+    public PowerArmorHudModel PowerArmor { get; } = new();
+
+    public ScopeOverlayModel Scope { get; } = new();
+
+    public HudExperience Experience { get; } = new();
+
+    public HudHitMarker Hit { get; } = new();
+
+    public HudLocation Location { get; } = new();
+
+    public ToastQueue? Toasts { get; set; }
+
+    public SubtitleQueue? Subtitles { get; set; }
+
+    public double SubtitleSize { get; set; } = 1;
+
+    public QuickContainerModel? QuickContainer { get; set; }
+
+    public bool ArtDrawn { get; set; }
+
+    public bool Hidden
+    {
+        get => _forceHidden || _hideTokens.Count > 0;
+        set => _forceHidden = value;
+    }
+
+    public bool MenuOpen { get; set; }
+
+    public int CharGenHudMode { get; set; }
+
+    public bool CharGenLimited => CharGenHudMode is 1 or 2;
+
+    private bool _creatorOpen;
+
+    // Requires: menus draw over the HUD, so messages move above them in the character creator and for a script tip in any menu.
+    public bool ToastsOverMenu
+    {
+        get => _creatorOpen || MenuOpen && CharGenHudMode != 3 && Toasts?.ShowsHelp == true;
+        set => _creatorOpen = value;
+    }
+
+    public double HealthCurrent { get; private set; } = 1;
+    public double HealthMax { get; private set; } = 1;
+    public double ActionPoints { get; private set; } = 1;
+    public double ActionPointsMax { get; private set; } = 1;
+    public double Breath { get; private set; } = 1;
+    public double BreathMax { get; private set; } = 1;
+    public bool BreathVisible { get; private set; }
+    public AmmoReadout Ammo { get; private set; }
+    public double CompassHeading { get; private set; }
+    public IReadOnlyList<CompassMarker> Markers => _markers;
+    public string ObjectiveText { get; private set; } = "";
+    public CrosshairState Crosshair { get; set; } = CrosshairState.Default;
+    public InteractionPrompt? Interaction { get; private set; }
+
+    public double HealthFraction => Fraction(HealthCurrent, HealthMax);
+
+    public double ActionPointsFraction => Fraction(ActionPoints, ActionPointsMax);
+
+    public double BreathFraction => Fraction(Breath, BreathMax);
+
+    public bool ShowBreath => BreathVisible && !Hidden && BreathMax > 0;
+
+    public double DamageFlashAlpha => _flashTime <= 0 ? 0 : _flashTime / DamageFlashSeconds * _flashIntensity;
+
+    public double ObjectiveEmphasis => Math.Min(1, _bannerTime);
+
+    public double ActionPointsAlpha =>
+        ActionPointsMax > 0 && ActionPoints >= ActionPointsMax && _apIdle >= ActionPointsDimDelaySeconds ? ActionPointsDimAlpha : 1;
+
+    public bool PowerArmorActive => PowerArmor.Visible && !Hidden && !CharGenLimited && Instruments.IsGroupVisible(HudGroup.PowerArmor);
+
+    public bool PowerArmorDialMode => PowerArmorActive && PowerArmor.DialMode;
+
+    public double PowerArmorHealthFill => PowerArmor.HealthFill ?? HealthFraction;
+
+    public double PowerArmorActionPointsFill => PowerArmor.ActionPointsFill ?? ActionPointsFraction;
+
+    public bool IsPowerArmorDrawn => PowerArmor.Alpha > 0 && !Hidden && !CharGenLimited && Instruments.IsGroupVisible(HudGroup.PowerArmor);
+
+    public double EffectsOffsetX => PowerArmorActive ? PowerArmor.EffectsOffsetX : 0;
+
+    public double EffectsOffsetY => PowerArmorActive ? PowerArmor.EffectsOffsetY : 0;
+
+    public bool IsScopeDrawn => Scope.Alpha > 0 && !Hidden;
+
+    public int PushHidden()
+    {
+        int token = ++_lastHideToken;
+        _hideTokens.Add(token);
+        return token;
+    }
+
+    public void PopHidden(int token) => _hideTokens.Remove(token);
+
+    public void SetHealth(double current, double max)
+    {
+        if (!double.IsFinite(current) || !double.IsFinite(max)) return;
+        max = Math.Max(0, max);
+        current = Math.Clamp(current, 0, max);
+        double dropped = _healthKnown && HealthMax > 0 ? (HealthCurrent - current) / HealthMax : 0;
+        HealthCurrent = current;
+        HealthMax = max;
+        _healthKnown = true;
+        if (dropped > 0) FlashDamage(dropped);
+    }
+
+    public void FlashDamage(double fractionOfHealth)
+    {
+        if (double.IsNaN(fractionOfHealth)) return;
+        double intensity = Math.Clamp(0.3 + 2 * Math.Max(0, fractionOfHealth), 0.3, 1);
+        _flashIntensity = Math.Max(intensity, DamageFlashAlpha);
+        _flashTime = DamageFlashSeconds;
+    }
+
+    public void SetActionPoints(double current, double max)
+    {
+        if (!double.IsFinite(current) || !double.IsFinite(max)) return;
+        max = Math.Max(0, max);
+        double next = Math.Clamp(current, 0, max);
+        if (next != ActionPoints || max != ActionPointsMax) _apIdle = 0;
+        ActionPoints = next;
+        ActionPointsMax = max;
+    }
+
+    public void SetBreath(double current, double max, bool visible)
+    {
+        if (!double.IsFinite(current) || !double.IsFinite(max)) return;
+        BreathMax = Math.Max(0, max);
+        Breath = Math.Clamp(current, 0, BreathMax);
+        BreathVisible = visible && BreathMax > 0;
+    }
+
+    public void ClearBreath()
+    {
+        Breath = 1;
+        BreathMax = 1;
+        BreathVisible = false;
+    }
+
+    public void SetAmmo(int clip, int reserve, bool infinite = false) =>
+        Ammo = new AmmoReadout(true, Math.Max(0, clip), Math.Max(0, reserve), infinite);
+
+    public void ClearAmmo() => Ammo = default;
+
+    public void SetHeading(double degrees)
+    {
+        if (!double.IsFinite(degrees)) return;
+        CompassHeading = CompassModel.Normalize360(degrees);
+    }
+
+    public void SetMarkers(IReadOnlyList<CompassMarker> markers)
+    {
+        _markers.Clear();
+        foreach (var marker in markers)
+            if (double.IsFinite(marker.Bearing)) _markers.Add(marker);
+    }
+
+    public void SetObjective(string? text)
+    {
+        string trimmed = text?.Trim() ?? "";
+        if (trimmed == ObjectiveText) return;
+        ObjectiveText = trimmed;
+        _bannerTime = trimmed.Length > 0 ? ObjectiveBannerSeconds : 0;
+    }
+
+    public void SetInteraction(string verb, string target, string keyLabel, double holdProgress = 0, string icon = "", string notice = "") =>
+        Interaction = new InteractionPrompt(verb, target, keyLabel, double.IsFinite(holdProgress) ? Math.Clamp(holdProgress, 0, 1) : 0, icon, notice);
+
+    public void ClearInteraction() => Interaction = null;
+
+    private static readonly Dictionary<HudElement, HudGroup> ElementGroups = new()
+    {
+        [HudElement.Health] = HudGroup.Vitals,
+        [HudElement.ActionPoints] = HudGroup.Vitals,
+        [HudElement.Ammo] = HudGroup.Ammo,
+        [HudElement.Compass] = HudGroup.Compass,
+        [HudElement.Crosshair] = HudGroup.Centre,
+        [HudElement.Interaction] = HudGroup.Centre,
+    };
+
+    private interface IVisibilityRule
+    {
+        bool IsVisible(HudState state);
+    }
+
+    private sealed class AmmoVisibility : IVisibilityRule
+    {
+        public bool IsVisible(HudState state) => state.Ammo.HasWeapon;
+    }
+
+    private sealed class CrosshairVisibility : IVisibilityRule
+    {
+        public bool IsVisible(HudState state) => state.Crosshair != CrosshairState.Hidden;
+    }
+
+    private sealed class ObjectiveVisibility : IVisibilityRule
+    {
+        public bool IsVisible(HudState state) => state.ObjectiveText.Length > 0;
+    }
+
+    private sealed class InteractionVisibility : IVisibilityRule
+    {
+        public bool IsVisible(HudState state) => state.Interaction.HasValue && !state.MenuOpen;
+    }
+
+    private static readonly Dictionary<HudElement, IVisibilityRule> ElementVisibility = new()
+    {
+        [HudElement.Ammo] = new AmmoVisibility(),
+        [HudElement.Crosshair] = new CrosshairVisibility(),
+        [HudElement.Objective] = new ObjectiveVisibility(),
+        [HudElement.Interaction] = new InteractionVisibility(),
+    };
+
+    private bool InCharGenHudMode(HudElement element) => element switch
+    {
+        HudElement.Crosshair or HudElement.Interaction or HudElement.Toasts or HudElement.Subtitles => true,
+        HudElement.ActionPoints or HudElement.Compass => CharGenHudMode == 2,
+        _ => false,
+    };
+
+    public bool IsShown(HudElement element)
+    {
+        if (!Settings.IsEnabled(element)) return false;
+        if (CharGenLimited && !InCharGenHudMode(element)) return false;
+        if (ElementGroups.TryGetValue(element, out var group) && !Instruments.IsGroupVisible(group)) return false;
+        if (Hidden) return element == HudElement.Subtitles || element == HudElement.Toasts && ToastsOverMenu;
+        return !ElementVisibility.TryGetValue(element, out var rule) || rule.IsVisible(this);
+    }
+
+    public void Tick(double dt)
+    {
+        if (!(dt > 0)) return;
+        _flashTime = Math.Max(0, _flashTime - dt);
+        _bannerTime = Math.Max(0, _bannerTime - dt);
+        _apIdle += dt;
+        Instruments.Tick(dt);
+        PowerArmor.Tick(dt);
+        Scope.Tick(dt);
+        Experience.Tick(dt);
+        Location.Tick(dt);
+        Hit.Tick(dt);
+    }
+
+    private static double Fraction(double current, double max) => max > 0 ? Math.Clamp(current / max, 0, 1) : 0;
+}
+
+public sealed class QuickContainerModel
+{
+    private readonly List<string> _items = new();
+    private int _selected;
+
+    public string Name { get; private set; } = "";
+
+    public IReadOnlyList<string> Items => _items;
+
+    public int Selected => _selected;
+
+    public int First { get; set; }
+
+    public bool Controller { get; set; }
+
+    public Func<string, string>? Words { get; set; }
+
+    public void Set(string name, IEnumerable<string> items, int selected)
+    {
+        Name = name;
+        _items.Clear();
+        _items.AddRange(items);
+        _selected = _items.Count == 0 ? 0 : Math.Clamp(selected, 0, _items.Count - 1);
+    }
+
+    public void Move(int step)
+    {
+        if (_items.Count > 0)
+            _selected = Math.Clamp(_selected + step, 0, _items.Count - 1);
+    }
+}

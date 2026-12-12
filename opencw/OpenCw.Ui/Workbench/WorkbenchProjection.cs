@@ -1,0 +1,194 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using OpenCommonwealth.Services.Ui.Character;
+using OpenCommonwealth.Services.Ui.Menus;
+
+namespace OpenCommonwealth.Services.Ui.Workbench;
+
+internal sealed record WorkbenchProjectionState(
+    IWorkbenchRecipes Recipes,
+    WorkbenchView View,
+    string Verb,
+    string TargetId,
+    string SlotId,
+    string OptionId,
+    int RowCount,
+    string? SelectedKey,
+    int SelectedIndex,
+    int ScrollTop,
+    bool CanRenameSelected);
+
+internal static class WorkbenchProjection
+{
+    private static readonly Dictionary<WorkbenchOptionState, string> StateWords = new()
+    {
+        [WorkbenchOptionState.Installed] = "Installed",
+        [WorkbenchOptionState.LackingMaterials] = "Lacking materials",
+        [WorkbenchOptionState.PerkRequired] = "Perk required",
+        [WorkbenchOptionState.Unavailable] = "Unavailable",
+    };
+
+    private static readonly Dictionary<WorkbenchView, Func<WorkbenchProjectionState, IReadOnlyList<MenuHint>>> HintBuilders = new()
+    {
+        [WorkbenchView.Confirm] = s => new[] { new MenuHint(MenuInputAction.Accept, s.Verb), new MenuHint(MenuInputAction.Back, "Cancel") },
+        [WorkbenchView.Targets] = TargetHints,
+    };
+
+    private static readonly Dictionary<WorkbenchView, Action<WorkbenchProjectionState, List<MenuTextLine>>> DetailBuilders = new()
+    {
+        [WorkbenchView.Targets] = AddTargetDetail,
+        [WorkbenchView.Slots] = AddSlotDetail,
+        [WorkbenchView.Options] = (s, lines) => AddOption(s, lines, s.SelectedKey ?? string.Empty),
+    };
+
+    private static readonly Dictionary<WorkbenchView, Func<WorkbenchProjectionState, IEnumerable<BenchRow>>> RowBuilders = new()
+    {
+        [WorkbenchView.Targets] = s => s.Recipes.Targets.Select(t => new BenchRow(t.Id, t.Name)),
+        [WorkbenchView.Slots] = s => s.Recipes.SlotsOf(s.TargetId).Select(slot => new BenchRow(slot.Id, slot.Name)),
+    };
+
+    internal static string StateWord(WorkbenchOptionState state) =>
+        StateWords.GetValueOrDefault(state, string.Empty);
+
+    internal static string BuildHeader(WorkbenchProjectionState state)
+    {
+        var parts = new List<string>();
+        if (state.View >= WorkbenchView.Slots)
+            parts.Add(Find(state.Recipes.Targets.Select(t => (t.Id, t.Name)), state.TargetId));
+        if (state.View >= WorkbenchView.Options)
+            parts.Add(Find(state.Recipes.SlotsOf(state.TargetId).Select(s => (s.Id, s.Name)), state.SlotId));
+        if (state.View >= WorkbenchView.Confirm)
+            parts.Add(Find(state.Recipes.OptionsOf(state.TargetId, state.SlotId).Select(o => (o.Id, o.Name)), state.OptionId));
+        return string.Join(" > ", parts);
+    }
+
+    internal static IReadOnlyList<MenuHint> BuildHints(WorkbenchProjectionState state) =>
+        HintBuilders.TryGetValue(state.View, out var build)
+            ? build(state)
+            : new[] { new MenuHint(MenuInputAction.Accept, "Select"), new MenuHint(MenuInputAction.Back, "Back") };
+
+    internal static List<BenchRow> BuildRows(WorkbenchProjectionState state)
+    {
+        var rows = RowBuilders.TryGetValue(state.View, out var build)
+            ? build(state)
+            : state.Recipes.OptionsOf(state.TargetId, state.SlotId).Select(o => new BenchRow(o.Id, TextOf(state, o)));
+        return rows.ToList();
+    }
+
+    internal static List<MenuTextLine> BuildDetailLines(WorkbenchProjectionState state, string emptyText)
+    {
+        var lines = new List<MenuTextLine>();
+        if (state.RowCount == 0 && state.View != WorkbenchView.Confirm)
+        {
+            lines.Add(new MenuTextLine(emptyText, LineTone.Muted));
+            return lines;
+        }
+        if (DetailBuilders.TryGetValue(state.View, out var build))
+            build(state, lines);
+        else
+        {
+            lines.Add(new MenuTextLine(
+                state.Verb + " " + Find(state.Recipes.OptionsOf(state.TargetId, state.SlotId).Select(o => (o.Id, o.Name)), state.OptionId) + "?",
+                LineTone.Heading));
+            AddRequirements(state, lines, state.OptionId);
+        }
+        return lines;
+    }
+
+    internal static BenchArtState BuildArtState(WorkbenchProjectionState state)
+    {
+        var targetId = state.View == WorkbenchView.Targets ? state.SelectedKey ?? string.Empty : state.TargetId;
+        var slots = state.Recipes.Targets.Any(t => t.Id == targetId) ? state.Recipes.SlotsOf(targetId) : Array.Empty<WorkbenchSlot>();
+        var item = state.Recipes.Targets.FirstOrDefault(t => t.Id == targetId)?.Name ?? string.Empty;
+        var optionId = state.View == WorkbenchView.Options ? state.SelectedKey ?? string.Empty : state.OptionId;
+        if (state.View == WorkbenchView.Targets)
+        {
+            return new BenchArtState(state.View, item, state.Recipes.Targets.Select(t => new BenchArtRow(t.Name)).ToList(),
+                state.SelectedIndex, state.ScrollTop,
+                slots.Where(s => s.Current.Length > 0).Select(s => new BenchArtRow(s.Current)).ToList(), -1, 0, Array.Empty<BenchNeed>());
+        }
+        if (state.View == WorkbenchView.Slots)
+        {
+            return new BenchArtState(state.View, item, slots.Select(s => new BenchArtRow(s.Name)).ToList(),
+                state.SelectedIndex, state.ScrollTop,
+                OptionRows(state.Recipes, targetId, state.SelectedKey ?? string.Empty), -1, 0, Array.Empty<BenchNeed>());
+        }
+        return new BenchArtState(state.View, item, OptionRows(state.Recipes, state.TargetId, state.SlotId),
+            state.View == WorkbenchView.Options ? state.SelectedIndex : OptionIndex(state),
+            state.View == WorkbenchView.Options ? state.ScrollTop : 0,
+            Array.Empty<BenchArtRow>(), -1, 0, Needs(state, optionId));
+    }
+
+    private static List<MenuHint> TargetHints(WorkbenchProjectionState state)
+    {
+        var hints = new List<MenuHint> { new(MenuInputAction.Accept, "Select") };
+        if (state.CanRenameSelected) hints.Add(new MenuHint(MenuInputAction.Favourite, "Rename"));
+        hints.Add(new MenuHint(MenuInputAction.Back, "Close"));
+        return hints;
+    }
+
+    private static List<BenchArtRow> OptionRows(IWorkbenchRecipes recipes, string targetId, string slotId) =>
+        slotId.Length == 0
+            ? new List<BenchArtRow>()
+            : recipes.OptionsOf(targetId, slotId)
+                .Select(o => new BenchArtRow(o.Name, recipes.StateOf(targetId, slotId, o.Id) is not (WorkbenchOptionState.Available or WorkbenchOptionState.Installed)))
+                .ToList();
+
+    private static int OptionIndex(WorkbenchProjectionState state) =>
+        state.Recipes.OptionsOf(state.TargetId, state.SlotId).ToList().FindIndex(o => o.Id == state.OptionId);
+
+    private static List<BenchNeed> Needs(WorkbenchProjectionState state, string optionId) =>
+        optionId.Length == 0
+            ? new List<BenchNeed>()
+            : state.Recipes.Requirements(state.TargetId, state.SlotId, optionId)
+                .Select(n => new BenchNeed(n.Name, state.Recipes.AvailableCount(n.Id), n.Needed)).ToList();
+
+    private static string Find(IEnumerable<(string Id, string Name)> items, string id)
+    {
+        foreach (var item in items)
+            if (item.Id == id) return item.Name;
+        return id;
+    }
+
+    private static string TextOf(WorkbenchProjectionState state, WorkbenchOption option)
+    {
+        var word = StateWord(state.Recipes.StateOf(state.TargetId, state.SlotId, option.Id));
+        return word.Length > 0 ? option.Name + " - " + word : option.Name;
+    }
+
+    private static void AddTargetDetail(WorkbenchProjectionState state, List<MenuTextLine> lines)
+    {
+        if (state.Recipes.Targets.FirstOrDefault(t => t.Id == state.SelectedKey) is { Description.Length: > 0 } target)
+            lines.Add(new MenuTextLine(target.Description));
+    }
+
+    private static void AddSlotDetail(WorkbenchProjectionState state, List<MenuTextLine> lines)
+    {
+        if (state.Recipes.SlotsOf(state.TargetId).FirstOrDefault(s => s.Id == state.SelectedKey) is { Current.Length: > 0 } slot)
+            lines.Add(new MenuTextLine("Now: " + slot.Current));
+    }
+
+    private static void AddOption(WorkbenchProjectionState state, List<MenuTextLine> lines, string optionId)
+    {
+        var option = state.Recipes.OptionsOf(state.TargetId, state.SlotId).FirstOrDefault(o => o.Id == optionId);
+        if (option is null) return;
+        lines.Add(new MenuTextLine(option.Name, LineTone.Heading));
+        var optionState = state.Recipes.StateOf(state.TargetId, state.SlotId, optionId);
+        if (optionState != WorkbenchOptionState.Available) lines.Add(new MenuTextLine(StateWord(optionState), LineTone.Bad));
+        if (option.Description.Length > 0) lines.Add(new MenuTextLine(option.Description));
+        AddRequirements(state, lines, optionId);
+    }
+
+    private static void AddRequirements(WorkbenchProjectionState state, List<MenuTextLine> lines, string optionId)
+    {
+        var needs = state.Recipes.Requirements(state.TargetId, state.SlotId, optionId);
+        if (needs.Count == 0) return;
+        lines.Add(new MenuTextLine("Needs", LineTone.Heading));
+        foreach (var need in needs)
+        {
+            var have = state.Recipes.AvailableCount(need.Id);
+            lines.Add(new MenuTextLine(CountText.HaveNeed(need.Name, have, need.Needed), have < need.Needed ? LineTone.Bad : LineTone.Normal));
+        }
+    }
+}

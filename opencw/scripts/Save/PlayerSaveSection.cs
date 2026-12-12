@@ -1,0 +1,89 @@
+using Godot;
+using System.Collections.Generic;
+using OpenCommonwealth.Services.Combat;
+using OpenCommonwealth.Services.Ui.Looks;
+
+namespace OpenCommonwealth;
+
+internal interface IPlayerLoadSnapshot
+{
+    void Apply(int playerLevel);
+}
+
+internal interface IPlayerSaveProvider
+{
+    void WriteSections(IDictionary<string, byte[]> sections);
+    IPlayerLoadSnapshot ParseLoad(IReadOnlyDictionary<string, byte[]> sections);
+    bool HasAutosaveContent();
+    void ResetForNewGame();
+    string CapturePlayerName();
+    string CaptureLocationName();
+    string DetectHostScene(Node? cellRoot);
+}
+
+internal sealed class PlayerSaveSection : IPlayerSaveProvider
+{
+    private readonly PlayerPlaceTracker _places = new();
+
+    private sealed class SavedPlayerSnapshot(
+        PlayerPlaceTracker places,
+        PlayerPlace? place,
+        VitalsSave? vitals,
+        ControllerActionSnapshot? actionState,
+        string? bodySex,
+        CharGenAppearanceState? appearance) : IPlayerLoadSnapshot
+    {
+        public void Apply(int playerLevel)
+        {
+            places.RestorePlace(place);
+            PlayerController.ApplyActionState(actionState);
+            PlayerController.ApplyBodySex(bodySex);
+            PlayerController.ApplySavedAppearance(appearance);
+            PlayerHealth.ApplySnapshot(vitals?.Vitals, playerLevel);
+            PlayerVitalsSave.Apply(vitals, null, PlayerLimbs.Current);
+        }
+    }
+
+    public void WriteSections(IDictionary<string, byte[]> sections)
+    {
+        Copy(PlayerVitalsSave.Sections(PlayerHealth.Snapshot, PlayerLimbs.Current), sections);
+        Copy(ControllerActionSave.Sections(PlayerController.CaptureActionState()), sections);
+        Copy(PlayerBodySave.Sections(PlayerController.CaptureBodySex()), sections);
+        Copy(PlayerBodySave.AppearanceSections(PlayerController.CaptureAppearance()), sections);
+        Copy(PlayerPlaceSave.Sections(_places.CapturePlace()), sections);
+    }
+
+    public IPlayerLoadSnapshot ParseLoad(IReadOnlyDictionary<string, byte[]> sections) =>
+        new SavedPlayerSnapshot(
+            _places,
+            PlayerPlaceSave.Read(sections),
+            PlayerVitalsSave.Read(sections),
+            ControllerActionSave.Read(sections),
+            PlayerBodySave.Read(sections),
+            PlayerBodySave.ReadAppearance(sections));
+
+    public bool HasAutosaveContent() =>
+        PlayerController.HasActionStateForAutosave()
+        || PlayerHealth.Snapshot is not null
+        || PlayerLimbs.Current.All.Count > 0;
+
+    public void ResetForNewGame()
+    {
+        _places.Reset();
+        PlayerLimbs.Current.Clear();
+        PlayerHealth.Detach();
+        PlayerController.ApplyActionState(null);
+        PlayerController.ApplySavedAppearance(null);
+    }
+
+    public string CapturePlayerName() => PlayerController.CaptureAppearance()?.PlayerName ?? "";
+
+    public string CaptureLocationName() => PlayerPlaceTracker.CaptureLocationName();
+
+    public string DetectHostScene(Node? cellRoot) => PlayerPlaceTracker.DetectHostScene(cellRoot);
+
+    private static void Copy(IReadOnlyDictionary<string, byte[]> source, IDictionary<string, byte[]> target)
+    {
+        foreach (var (sectionName, payload) in source) target[sectionName] = payload;
+    }
+}

@@ -1,0 +1,474 @@
+name: opencw-tests
+
+on:
+  push:
+    branches: ["ci/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_NOLOGO: "1"
+  MSBUILDUSESERVER: "0"
+  DOTNET_CLI_USE_MSBUILD_SERVER: "0"
+
+jobs:
+  choose-runner:
+    name: Choose Linux runner (Colab if idle, else GitHub)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: garden-engine-ci
+    outputs:
+      linux_runner: ${{ steps.runner_pick.outputs.linux_runner }}
+    steps:
+      - name: Mint the CI app token for the runner list
+        id: app_token
+        if: ${{ vars.USE_COLAB_RUNNER == 'true' && vars.USE_CI_APP_TOKEN == 'true' && vars.CI_APP_ID != '' }}
+        continue-on-error: true
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ vars.CI_APP_ID }}
+          private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
+
+      - name: Pick idle Colab runner or spill to GitHub
+        id: runner_pick
+        env:
+          APP_TOKEN: ${{ steps.app_token.outputs.token }}
+          PAT_TOKEN: ${{ secrets.GE_PUBLIC_CI_TOKEN }}
+          USE_COLAB: ${{ vars.USE_COLAB_RUNNER }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          runner="ubuntu-24.04"
+          # Constraint: push only; private PRs arrive as ci/pr-* pushes and a public PR event must never reach a self-hosted runner.
+          if [ "$USE_COLAB" = "true" ] && [ "$EVENT_NAME" = "push" ]; then
+            idle=""
+            for tok in "$APP_TOKEN" "$PAT_TOKEN"; do
+              [ -n "$tok" ] || continue
+              if idle=$(GH_TOKEN="$tok" gh api "repos/${GITHUB_REPOSITORY}/actions/runners" \
+                --jq '[.runners[] | select(.status=="online" and .busy==false and (.labels | map(.name) | index("colab-linux")))] | length' 2>>"$RUNNER_TEMP/runners.err"); then
+                break
+              fi
+              idle=""
+            done
+            if [ -n "$idle" ]; then
+              echo "Idle Colab runners: $idle"
+              if [ "$idle" -gt 0 ]; then
+                runner="colab-linux"
+              fi
+            else
+              echo "::warning::Cannot list this repo's runners ($(tr '\n' ' ' < "$RUNNER_TEMP/runners.err" 2>/dev/null | cut -c1-200)); give the CI app or GE_PUBLIC_CI_TOKEN Administration read here. Sending 1 run in 4 to Colab."
+              if (( GITHUB_RUN_ID % 4 == 0 )); then
+                runner="colab-linux"
+              fi
+            fi
+          fi
+          echo "Selected Linux runner: $runner"
+          echo "linux_runner=$runner" >> "$GITHUB_OUTPUT"
+
+  opencw:
+    name: UI, guard tools, and Papyrus tests against the pinned Radicle
+    needs: choose-runner
+    runs-on: ${{ needs.choose-runner.outputs.linux_runner || 'ubuntu-24.04' }}
+    timeout-minutes: 90
+    environment: garden-engine-ci
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        timeout-minutes: 5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Scope changed paths per suite
+        timeout-minutes: 5
+        id: scope
+        env:
+          GH_TOKEN: ${{ secrets.GE_PUBLIC_CI_TOKEN }}
+        run: |
+          # Constraint: fail open; any lookup problem or >=300 files runs both suites.
+          source=$(git log -1 --format=%B | sed -n 's/^Source-Commit: \([0-9a-f]\{40\}\)$/\1/p')
+          echo "source=$source" >> "$GITHUB_OUTPUT"
+          files=""
+          [ -z "$source" ] || files=$(gh api "repos/G-A-R-D-E-N/Garden-Engine/compare/main...$source" --paginate --jq '.files[] | .filename, (.previous_filename // empty)' 2>/dev/null) || files=""
+          [ -n "$files" ] || echo "::notice::compare lookup failed or was empty; running both suites"
+          count=$(grep -c . <<<"$files" || true)
+          ui_rel=$(grep -E '^(Directory\.Build\.props$|opencw/(OpenCw\.Core/|OpenCw\.Combat/|OpenCw\.Generators/|OpenCw\.Ui/|OpenCw\.Editor/|OpenCw\.Simulation/|OpenCw\.Dialogue/|Services/|scripts/|scenes/|tools/|native/radicle/|project\.godot$|NuGet\.config$)|tests/(OpenCw\.Ui\.Tests|GuardTools\.Tests)/|tools/(GameDataGuard|UiReleaseGate)/)' <<<"$files" | grep -vE '^opencw/tools/launcher/' || true)
+          papyrus_rel=$(grep -E '^(Directory\.Build\.props$|opencw/(OpenCw\.Core/|OpenCw\.Combat/|OpenCw\.Generators/|OpenCw\.Papyrus/|OpenCw\.Simulation/|OpenCw\.Dialogue/|OpenCw\.Pipeline/GameDataConversion/StageProgress\.cs$|Services/|scripts/|native/radicle/|NuGet\.config$)|tests/OpenCw\.Papyrus\.Tests/|tools/papyrus/|docs/proof/papyrus-evidence-registry\.json$)' <<<"$files" || true)
+          worldspace_winding_rel=$(grep -E '^(opencw/Services/Worldspace/Compile/WorldspaceCellCompiler\.cs|tests/OpenCw\.Winding\.Tests/WorldspaceBuildTests\.cs|tests/OpenCw\.Ui\.Tests/(WorldspaceCell|ManifestCell|ConvertStageBatchExit))' <<<"$files" || true)
+          if [ -z "$files" ] || [ "$count" -ge 300 ]; then
+            ui_run=true
+            papyrus_run=true
+            worldspace_winding_run=true
+            game_run=true
+          else
+            [ -n "$ui_rel" ] && ui_run=true || ui_run=false
+            [ -n "$papyrus_rel" ] && papyrus_run=true || papyrus_run=false
+            [ -n "$worldspace_winding_rel" ] && worldspace_winding_run=true || worldspace_winding_run=false
+            grep -qE '^(Directory\.Build\.props|BannedSymbols\.txt|\.editorconfig|opencw/|\.github/public-ci/workflows/opencw-tests\.yml)' <<<"$files" && game_run=true || game_run=false
+          fi
+          [ "$worldspace_winding_run" = true ] && ui_run=true
+          [ "$ui_run" = true ] || [ "$papyrus_run" = true ] || [ "$game_run" = true ] && any_run=true || any_run=false
+          echo "ui_run=$ui_run" >> "$GITHUB_OUTPUT"
+          echo "papyrus_run=$papyrus_run" >> "$GITHUB_OUTPUT"
+          echo "game_run=$game_run" >> "$GITHUB_OUTPUT"
+          echo "worldspace_winding_run=$worldspace_winding_run" >> "$GITHUB_OUTPUT"
+          echo "any_run=$any_run" >> "$GITHUB_OUTPUT"
+          echo "scope: ui=$ui_run papyrus=$papyrus_run worldspace_winding=$worldspace_winding_run game=$game_run"
+
+      - name: Install .NET SDK
+        timeout-minutes: 5
+        if: steps.scope.outputs.any_run == 'true'
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.tool_cache }}/dotnet
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Resolve the pinned Radicle commit
+        timeout-minutes: 5
+        if: steps.scope.outputs.any_run == 'true'
+        id: radicle_key
+        run: |
+          set -euo pipefail
+          commit=$(sed -n 's/^set(RADICLE_COMMIT \([0-9a-f]\{40\}\))$/\1/p' opencw/native/radicle/CMakeLists.txt)
+          [ -n "$commit" ] || { echo "::error::no RADICLE_COMMIT in opencw/native/radicle/CMakeLists.txt"; exit 1; }
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+      - name: Restore NuGet packages
+        timeout-minutes: 5
+        if: steps.scope.outputs.any_run == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('opencw/NuGet.config', 'opencw/OpenCw.Core/**/*.csproj', 'opencw/OpenCw.Combat/**/*.csproj', 'opencw/OpenCw.Generators/**/*.csproj', 'opencw/OpenCw.Ui/**/*.csproj', 'opencw/OpenCw.Papyrus/**/*.csproj', 'opencw/OpenCw.Simulation/**/*.csproj', 'opencw/OpenCw.Dialogue/**/*.csproj', 'tests/OpenCw.Ui.Tests/**/*.csproj', 'tests/OpenCw.Papyrus.Tests/**/*.csproj', 'tests/GuardTools.Tests/**/*.csproj', 'tools/GameDataGuard/**/*.csproj', 'tools/UiReleaseGate/**/*.csproj') }}
+          restore-keys: |
+            nuget-${{ runner.os }}-
+
+      - name: Restore compiled Radicle binary
+        timeout-minutes: 5
+        if: steps.scope.outputs.any_run == 'true'
+        id: radicle_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: opencw/native/radicle/bin
+          key: radicle-${{ runner.os }}-${{ steps.radicle_key.outputs.commit }}-${{ hashFiles('opencw/native/radicle/CMakeLists.txt') }}
+
+      - name: Restore prebuilt Radicle release
+        timeout-minutes: 5
+        if: steps.scope.outputs.any_run == 'true' && steps.radicle_cache.outputs.cache-hit != 'true'
+        id: radicle_release
+        env:
+          GH_TOKEN: ${{ secrets.GE_RADICLE_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          [ -n "$GH_TOKEN" ] || { echo "hit=false" >> "$GITHUB_OUTPUT"; exit 0; }
+          commit="${{ steps.radicle_key.outputs.commit }}"
+          hash=$(sha256sum opencw/native/radicle/CMakeLists.txt | awk '{print $1}')
+          tag="radicle-${commit}"
+          asset="radicle-${{ runner.os }}-${hash}.tar.gz"
+          if gh release download "$tag" --repo G-A-R-D-E-N/GardenTools --pattern "$asset" --dir "$RUNNER_TEMP" --clobber >/dev/null 2>&1; then
+            mkdir -p opencw/native/radicle/bin
+            tar -xzf "$RUNNER_TEMP/$asset" -C opencw/native/radicle/bin
+            echo "hit=true" >> "$GITHUB_OUTPUT"
+            echo "Restored private prebuilt Radicle from $tag ($asset)"
+          else
+            echo "hit=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Fetch Radicle at the pinned commit
+        timeout-minutes: 5
+        if: steps.scope.outputs.any_run == 'true'
+        env:
+          RADICLE_TOKEN: ${{ secrets.GE_RADICLE_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          [ -n "$RADICLE_TOKEN" ] || { echo "::error::GE_RADICLE_READ_TOKEN is not set, so the private Radicle source cannot be fetched"; exit 1; }
+          commit="${{ steps.radicle_key.outputs.commit }}"
+          basic=$(printf 'x-access-token:%s' "$RADICLE_TOKEN" | base64 -w0)
+          echo "::add-mask::$basic"
+          git init --quiet radicle-src
+          git -C radicle-src remote add origin https://github.com/G-A-R-D-E-N/GardenTools.git
+          git -C radicle-src -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $basic" fetch --quiet --depth=1 origin "$commit" \
+            || { echo "::error::could not fetch Radicle $commit from G-A-R-D-E-N/GardenTools; the token cannot read it or the commit is gone"; exit 1; }
+          git -C radicle-src checkout --quiet FETCH_HEAD
+          if [ "${{ steps.radicle_cache.outputs.cache-hit }}" = "true" ] || [ "${{ steps.radicle_release.outputs.hit }}" = "true" ]; then
+            mkdir -p opencw/native/radicle/bin
+            printf '<Project><PropertyGroup><RadicleSourceDir>%s/radicle-src</RadicleSourceDir></PropertyGroup></Project>\n' "$GITHUB_WORKSPACE" > opencw/native/radicle/bin/Radicle.props
+          fi
+          echo "Radicle $commit"
+
+      - name: Build Radicle
+        timeout-minutes: 20
+        if: steps.scope.outputs.any_run == 'true' && steps.radicle_cache.outputs.cache-hit != 'true' && steps.radicle_release.outputs.hit != 'true'
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/radicle-build.log"
+          status=0
+          gen=()
+          command -v ninja >/dev/null 2>&1 && gen=(-G Ninja)
+          cmake "${gen[@]}" -S opencw/native/radicle -B opencw/native/radicle/build -DCMAKE_BUILD_TYPE=None \
+            -DCMAKE_C_FLAGS="-O1 -fno-diagnostics-show-caret" -DCMAKE_CXX_FLAGS="-O1 -fno-diagnostics-show-caret" \
+            "-DFETCHCONTENT_SOURCE_DIR_RADICLE=$GITHUB_WORKSPACE/radicle-src" >"$log" 2>&1 \
+            && cmake --build opencw/native/radicle/build --target radicle_c --parallel "$(nproc)" >>"$log" 2>&1 \
+            || status=$?
+          if [ "$status" -ne 0 ]; then
+            grep -E '^(CMake Error|fatal:|curl:)|not found|No such file|Permission denied|No space left|Could NOT|HTTP' "$log" | grep -v 'radicle-src' | cut -c1-160 | head -5 || true
+            echo "::error::Radicle build failed (status $status); output withheld"
+            exit "$status"
+          fi
+
+      - name: Verify the Radicle output
+        timeout-minutes: 5
+        if: steps.scope.outputs.any_run == 'true'
+        run: ls opencw/native/radicle/bin/*radicle* >/dev/null
+
+      - name: Restore .NET projects once
+        timeout-minutes: 5
+        if: steps.scope.outputs.any_run == 'true'
+        run: |
+          set -euo pipefail
+          projects=()
+          if [ "${{ steps.scope.outputs.ui_run }}" = "true" ]; then
+            projects+=(tests/OpenCw.Ui.Tests tests/GuardTools.Tests tools/UiReleaseGate tools/GameDataGuard)
+          fi
+          if [ "${{ steps.scope.outputs.papyrus_run }}" = "true" ]; then
+            projects+=(tests/OpenCw.Papyrus.Tests)
+          fi
+          for proj in "${projects[@]}"; do
+            dotnet restore "$proj" -v q
+          done
+
+      - name: Run UI, guard tools, and Papyrus suites
+        timeout-minutes: 20
+        id: suites
+        if: steps.scope.outputs.any_run == 'true'
+        env:
+          OPENCW_REPO_ROOT: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          ui_run="${{ steps.scope.outputs.ui_run }}"
+          papyrus_run="${{ steps.scope.outputs.papyrus_run }}"
+
+          run_ui() {
+            set -euo pipefail
+            local projects=(OpenCw.Ui.Tests GuardTools.Tests)
+            local -A pids=()
+            for project in "${projects[@]}"; do
+              dotnet test "tests/$project" -c Debug --no-restore -v q --blame-hang-timeout 120s --blame-hang-dump-type none -p:UseSharedCompilation=false --logger "trx;LogFileName=$RUNNER_TEMP/$project.trx" >"$RUNNER_TEMP/$project.log" 2>&1 &
+              pids[$project]=$!
+            done
+            local tools=(UiReleaseGate GameDataGuard)
+            local -A bpids=()
+            for tool in "${tools[@]}"; do
+              dotnet build "tools/$tool" -c Release --no-restore -v q >"$RUNNER_TEMP/$tool-build.log" 2>&1 &
+              bpids[$tool]=$!
+            done
+            local overall=0
+            for project in "${projects[@]}"; do
+              local log="$RUNNER_TEMP/$project.log"
+              local trx="$RUNNER_TEMP/$project.trx"
+              local st=0
+              wait "${pids[$project]}" || st=$?
+              echo "== $project (status $st)"
+              grep -E '^(Passed|Failed)!' "$log" | grep -v 'radicle-src' || true
+              grep -E '^(OpenCw\.Ui|GuardTools)\.Tests\.[A-Za-z0-9_.]+$' "$log" | sort -u | head -5 || true
+              grep -oE '<UnitTestResult [^>]*>' "$trx" 2>/dev/null | grep 'outcome="Failed"' | sed -nE 's/.*testName="([A-Za-z0-9_.]+).*/\1/p' | sort -u | head -60 || true
+              python3 - "$trx" <<'PY' || true
+          import sys, xml.etree.ElementTree as ET
+          try:
+              root = ET.parse(sys.argv[1]).getroot()
+          except (OSError, ET.ParseError):
+              sys.exit(0)
+          shown = 0
+          for result in root.iter():
+              if not result.tag.endswith('UnitTestResult') or result.get('outcome') != 'Failed':
+                  continue
+              if shown == 20:
+                  break
+              shown += 1
+              message = ''
+              for element in result.iter():
+                  if element.tag.endswith('Message') and element.text and element.text.strip():
+                      message = ' | '.join(line.strip() for line in element.text.splitlines() if line.strip())
+                      break
+              print(f"{result.get('testName', '?')}: {message or '(no message)'}".replace('radicle-src', '<radicle-src>')[:600])
+          PY
+              grep -oE 'error [A-Z]+[0-9]+' "$log" | sort | uniq -c | head -20 || true
+              grep -E ' error CS[0-9]+:' "$log" | grep -v 'radicle-src' | sed -E 's/\[[^]]*\]$//' | sort -u | head -20 || true
+              [ "$st" -eq 0 ] || overall=$st
+            done
+            local build_ok=0
+            for tool in "${tools[@]}"; do
+              local log="$RUNNER_TEMP/$tool-build.log"
+              local st=0
+              wait "${bpids[$tool]}" || st=$?
+              echo "== $tool build (status $st)"
+              grep -E ' error [A-Z]+[0-9]+:' "$log" | sort -u | head -20 || true
+              [ "$st" -eq 0 ] || { overall=$st; build_ok=1; }
+            done
+            if [ "$build_ok" -eq 0 ]; then
+              local -A spids=()
+              for tool in GameDataGuard UiReleaseGate; do
+                dotnet run --project "tools/$tool" -c Release --no-build -- --self-test >"$RUNNER_TEMP/$tool-selftest.log" 2>&1 &
+                spids[$tool]=$!
+              done
+              dotnet run --project tools/GameDataGuard -c Release --no-build -- --repo . >"$RUNNER_TEMP/GameDataGuard-repo.log" 2>&1 &
+              local gpid=$!
+              for tool in GameDataGuard UiReleaseGate; do
+                local log="$RUNNER_TEMP/$tool-selftest.log"
+                local st=0
+                wait "${spids[$tool]}" || st=$?
+                echo "== $tool self-test (status $st)"
+                if [ "$st" -ne 0 ]; then
+                  grep -E ' error [A-Z]+[0-9]+:|BLOCKED|Fixture failed|Unhandled' "$log" | sort -u | head -20 || true
+                  overall=$st
+                fi
+              done
+              local gst=0
+              wait "$gpid" || gst=$?
+              echo "== GameDataGuard --repo . (status $gst)"
+              [ "$gst" -eq 0 ] || { cat "$RUNNER_TEMP/GameDataGuard-repo.log" | head -40; overall=$gst; }
+            fi
+            return "$overall"
+          }
+
+          run_papyrus() {
+            set -euo pipefail
+            python3 tools/papyrus/validate_evidence_registry.py docs/proof/papyrus-evidence-registry.json || return $?
+            python3 tests/OpenCw.Papyrus.Tests/check_record_coverage.py || return $?
+            local log="$RUNNER_TEMP/papyrus-tests.log"
+            local trx="$RUNNER_TEMP/papyrus-tests.trx"
+            local st=0
+            dotnet test tests/OpenCw.Papyrus.Tests -c Debug --no-restore -v q -p:UseSharedCompilation=false --logger "trx;LogFileName=$trx" >"$log" 2>&1 || st=$?
+            echo "== OpenCw.Papyrus.Tests (status $st)"
+            grep -E '^(Passed|Failed)!' "$log" | grep -v 'radicle-src' || true
+            grep -oE '<UnitTestResult [^>]*>' "$trx" 2>/dev/null | grep 'outcome="Failed"' | sed -nE 's/.*testName="([A-Za-z0-9_.]+).*/\1/p' | sort -u | head -60 || true
+            python3 - "$trx" <<'PY' || true
+          import sys, xml.etree.ElementTree as ET
+          try:
+              root = ET.parse(sys.argv[1]).getroot()
+          except (OSError, ET.ParseError):
+              sys.exit(0)
+          shown = 0
+          for result in root.iter():
+              if not result.tag.endswith('UnitTestResult') or result.get('outcome') != 'Failed':
+                  continue
+              if shown == 20:
+                  break
+              shown += 1
+              message = ''
+              for element in result.iter():
+                  if element.tag.endswith('Message') and element.text and element.text.strip():
+                      message = ' | '.join(line.strip() for line in element.text.splitlines() if line.strip())
+                      break
+              print(f"{result.get('testName', '?')}: {message or '(no message)'}".replace('radicle-src', '<radicle-src>')[:600])
+          PY
+            grep -oE 'error [A-Z]+[0-9]+' "$log" | sort | uniq -c | head -20 || true
+            return "$st"
+          }
+
+          ui_result=skipped
+          papyrus_result=skipped
+          overall=0
+          if [ "$ui_run" = "true" ]; then
+            ui_st=0
+            run_ui >"$RUNNER_TEMP/ui-suite.out" 2>&1 || ui_st=$?
+            if [ "$ui_st" -eq 0 ]; then ui_result=success; else ui_result=failure; overall=1; fi
+            cat "$RUNNER_TEMP/ui-suite.out"
+          fi
+          if [ "$papyrus_run" = "true" ]; then
+            papyrus_st=0
+            run_papyrus >"$RUNNER_TEMP/papyrus-suite.out" 2>&1 || papyrus_st=$?
+            if [ "$papyrus_st" -eq 0 ]; then papyrus_result=success; else papyrus_result=failure; overall=1; fi
+            cat "$RUNNER_TEMP/papyrus-suite.out"
+          fi
+          echo "ui_result=$ui_result" >> "$GITHUB_OUTPUT"
+          echo "papyrus_result=$papyrus_result" >> "$GITHUB_OUTPUT"
+          exit "$overall"
+
+      - name: Compile the game project from the private source
+        timeout-minutes: 20
+        id: game
+        if: ${{ !cancelled() && steps.scope.outputs.game_run == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GE_PUBLIC_CI_TOKEN }}
+          SOURCE_SHA: ${{ steps.scope.outputs.source }}
+        run: |
+          # Constraint: the private tree stays on the runner; only errors in publicly exported files are printed.
+          set -uo pipefail
+          [ -n "$SOURCE_SHA" ] || { echo "::error::no Source-Commit trailer, so the private game source cannot be fetched"; exit 1; }
+          basic=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$basic"
+          git init --quiet game-src
+          git -C game-src remote add origin https://github.com/G-A-R-D-E-N/Garden-Engine.git
+          git -C game-src -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $basic" fetch --quiet --depth=1 origin "$SOURCE_SHA" \
+            || { echo "::error::could not fetch the private source at $SOURCE_SHA; GE_PUBLIC_CI_TOKEN needs contents read on G-A-R-D-E-N/Garden-Engine"; exit 1; }
+          git -C game-src checkout --quiet FETCH_HEAD
+          unset GH_TOKEN basic
+          cp -r opencw/native/radicle/bin game-src/opencw/native/radicle/ \
+            || { echo "::error::Radicle native build output is missing; see the Radicle build steps above"; rm -rf game-src; exit 1; }
+          log="$RUNNER_TEMP/game-compile.log"
+          st=0
+          (cd game-src/opencw && dotnet restore OpenCommonwealth.csproj -v q && dotnet build OpenCommonwealth.csproj --no-restore -c Debug -v q -p:UseSharedCompilation=false) >"$log" 2>&1 || st=$?
+          echo "== OpenCommonwealth.csproj compile (status $st)"
+          withheld=0
+          while IFS= read -r line; do
+            rel=${line#"$GITHUB_WORKSPACE/game-src/"}
+            if [ "$rel" != "$line" ] && [ -f "${rel%%[( ]*}" ]; then echo "$rel"; else withheld=$((withheld + 1)); fi
+          done < <(grep -E ': error [A-Z]+[0-9]+:' "$log" | sed -E 's/ \[[^]]*\]$//' | sort -u)
+          [ "$withheld" -eq 0 ] || echo "$withheld errors in files that are not exported publicly; output withheld"
+          rm -rf game-src
+          exit "$st"
+
+      - name: Post results as commit statuses on the private commit
+        timeout-minutes: 30
+        if: always() && !cancelled()
+        env:
+          GH_TOKEN: ${{ secrets.GE_PUBLIC_CI_TOKEN }}
+          SOURCE_SHA: ${{ steps.scope.outputs.source }}
+          HEAD_COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+          UI_RUN: ${{ steps.scope.outputs.ui_run }}
+          PAPYRUS_RUN: ${{ steps.scope.outputs.papyrus_run }}
+          UI_RESULT: ${{ steps.suites.outputs.ui_result }}
+          PAPYRUS_RESULT: ${{ steps.suites.outputs.papyrus_result }}
+          GAME_RUN: ${{ steps.scope.outputs.game_run }}
+          GAME_RESULT: ${{ steps.game.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          source="${SOURCE_SHA:-}"
+          [ -n "$source" ] || source=$(printf '%s\n' "${HEAD_COMMIT_MESSAGE:-}" | sed -n 's/^Source-Commit: \([0-9a-f]\{40\}\)$/\1/p')
+          [ -n "$source" ] || source=$(git log -1 --format=%B 2>/dev/null | sed -n 's/^Source-Commit: \([0-9a-f]\{40\}\)$/\1/p')
+          [ -n "$source" ] || { echo "::error::no Source-Commit trailer"; exit 1; }
+
+          post_suite() {
+            local ctx="$1" run_flag="$2" res="$3" state description
+            if [ "$run_flag" = "false" ]; then
+              state=success
+              description="skipped: out of scope"
+            elif [ "$run_flag" = "true" ] && [ "$res" = "success" ]; then
+              state=success
+              description="passed"
+            else
+              state=failure
+              description="failed"
+            fi
+            retry() { for i in 1 2 3 4 5 6 7 8 9 10; do "$@" && return 0; [ "$i" -lt 10 ] || return 1; echo "::warning::status post try $i failed; retrying in 90s"; sleep 90; done; }
+            retry gh api "repos/G-A-R-D-E-N/Garden-Engine/statuses/$source" -f state="$state" \
+              -f context="$ctx" -f target_url="$RUN_URL" -f description="${description:0:140}" >/dev/null
+            echo "$state posted for $ctx ($description)"
+          }
+
+          context="public-ci/opencw-ui-tests"
+          post_suite "$context" "${UI_RUN:-}" "${UI_RESULT:-}"
+          context="public-ci/opencw-papyrus-tests"
+          post_suite "$context" "${PAPYRUS_RUN:-}" "${PAPYRUS_RESULT:-}"
+          context="public-ci/opencw-game-compile"
+          post_suite "$context" "${GAME_RUN:-}" "${GAME_RESULT:-}"
