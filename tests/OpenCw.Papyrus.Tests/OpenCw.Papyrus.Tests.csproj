@@ -1,0 +1,55 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <Import Project="..\..\opencw\native\radicle\bin\Radicle.props" Condition="Exists('..\..\opencw\native\radicle\bin\Radicle.props')" />
+  <ItemGroup>
+    <Compile Include="..\OpenCw.Ui.Tests\Fo4Data.cs" Link="Fo4Data.cs" />
+    <EmbeddedResource Include="*.coverage.json" LogicalName="%(Filename)%(Extension)" />
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.14.0" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.12.0" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="4.0.2" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../opencw/OpenCw.Core/OpenCw.Core.csproj" />
+    <ProjectReference Include="../../opencw/OpenCw.Generators/OpenCw.Generators.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="true" />
+    <ProjectReference Include="../../opencw/OpenCw.Papyrus/OpenCw.Papyrus.csproj" />
+    <ProjectReference Include="../../opencw/OpenCw.Dialogue/OpenCw.Dialogue.csproj" />
+    <ProjectReference Include="../../opencw/OpenCw.Simulation/OpenCw.Simulation.csproj" />
+    <ProjectReference Include="../../opencw/OpenCw.Ui/OpenCw.Ui.csproj" Condition="Exists('../../opencw/scripts/Session/PapyrusPresentationBridge.cs')" />
+    <Compile Include="../../opencw/scripts/Actors/Primitives/NpcFacts.cs" Link="Conditions/NpcFacts.cs" />
+    <Compile Include="../../opencw/scripts/Actors/Packages/PackageConditionValues.cs" Link="Conditions/PackageConditionValues.cs" />
+    <Compile Include="../../opencw/Services/Gameplay/Papyrus/RadicleQuestStartup.cs" Link="Quest/RadicleQuestStartup.cs" />
+    <Compile Include="../../opencw/OpenCw.Pipeline/GameDataConversion/StageProgress.cs" Link="Freshness/StageProgress.cs" />
+    <Compile Include="../../opencw/OpenCw.Pipeline/Converter/FxSystemConverter.cs" Link="Converter/FxSystemConverter.cs" />
+    <Compile Include="../../opencw/Services/Worldspace/Furniture/FurnitureSlots.cs" Link="Furniture/FurnitureSlots.cs" />
+    <Compile Include="../../opencw/Services/Gameplay/Interaction/PapyrusServices/PapyrusServiceComposition.cs" Link="Services/PapyrusServiceComposition.cs" />
+    <Compile Include="../../opencw/Services/Gameplay/Interaction/PapyrusServices/LiveInputLayerService.cs" Link="Services/LiveInputLayerService.cs" />
+    <Compile Include="../../opencw/Services/Gameplay/Interaction/PapyrusServices/PlayerControlLock.cs" Link="Services/PlayerControlLock.cs" />
+    <Compile Include="../../opencw/Services/Gameplay/Interaction/PapyrusServices/LiveActorPresentation.cs" Link="Services/LiveActorPresentation.cs" />
+    <Compile Include="../../opencw/Services/Gameplay/Interaction/ImageSpace/ImageSpaceModifierModels.cs" Link="Services/ImageSpaceModifierModels.cs" Condition="Exists('../../opencw/scripts/Session/PapyrusPresentationBridge.cs')" />
+    <Compile Include="../../opencw/Services/Gameplay/Interaction/ImageSpace/ImageSpaceCrossFadeTrack.cs" Link="Services/ImageSpaceCrossFadeTrack.cs" Condition="Exists('../../opencw/scripts/Session/PapyrusPresentationBridge.cs')" />
+    <Compile Include="../../opencw/Services/Gameplay/Interaction/ImageSpace/ImageSpaceModifierBlender.cs" Link="Services/ImageSpaceModifierBlender.cs" Condition="Exists('../../opencw/scripts/Session/PapyrusPresentationBridge.cs')" />
+    <Compile Include="../../opencw/scripts/Session/PapyrusPresentationBridge.cs" Link="Services/PapyrusPresentationBridge.cs" Condition="Exists('../../opencw/scripts/Session/PapyrusPresentationBridge.cs')" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Remove="Mq101HeadlessTests.cs" Condition="!Exists('../../opencw/scripts/Session/PapyrusPresentationBridge.cs')" />
+    <Compile Remove="Mq101TimelineTests.cs" Condition="!Exists('../../opencw/scripts/Session/PapyrusPresentationBridge.cs')" />
+    <Compile Remove="Mq101VaultWalkTests.cs" Condition="!Exists('../../opencw/scripts/Session/PapyrusPresentationBridge.cs')" />
+    <Compile Remove="HeadlessQuestWalk.cs" Condition="!Exists('../../opencw/scripts/Session/PapyrusPresentationBridge.cs')" />
+    <Compile Remove="HeadlessSceneWorld.cs" Condition="!Exists('../../opencw/scripts/Session/PapyrusPresentationBridge.cs')" />
+  </ItemGroup>
+  <!-- The Host skeleton test loads the pinned native library, so it must sit next to the test
+       assembly. The file only exists after the Radicle build step in the Papyrus test workflow. -->
+  <ItemGroup Condition="Exists('..\..\opencw\native\radicle\bin')">
+    <None Include="..\..\opencw\native\radicle\bin\radicle.dll" Link="radicle.dll" CopyToOutputDirectory="PreserveNewest" Condition="Exists('..\..\opencw\native\radicle\bin\radicle.dll')" />
+    <None Include="..\..\opencw\native\radicle\bin\libradicle*.so" Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup>
+    <Using Include="OpenCommonwealth.Services.Papyrus.Records" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,304 @@
+using System;
+using Godot;
+using OpenCommonwealth.Services;
+using OpenCommonwealth.Services.Interaction;
+using OpenCommonwealth.Services.Navigation;
+using OpenCommonwealth.Services.Ui.Trade;
+
+namespace OpenCommonwealth;
+
+public partial class NpcDoorTrip : Node
+{
+    public const string NodeName = "NpcDoorTrip";
+    public const float RetrySeconds = 2f;
+
+    private static readonly DoorOpenAccess Doors = new();
+
+    private Node3D _puppet = null!;
+    private NavTrip? _trip;
+    private NavTripExecutor _executor = new();
+    private NavProfile? _profile;
+    private float _speed = NavWalker.DefaultSpeed;
+    private float _retryAt;
+    private float _clock;
+    private string? _goalKey;
+    private string? _goalCellKey;
+    private Vector3 _goal;
+    private Action? _onArrived;
+    private Action? _onFailed;
+
+    public bool Active => _trip is not null && _executor.Status is NavTripStatus.WalkingLeg or NavTripStatus.WaitingForDoor;
+
+    public bool IsRunningTo(string? goalKey, string? goalCellKey, Vector3 goal) =>
+        Active && ((goalKey is not null && string.Equals(_goalKey, goalKey, StringComparison.OrdinalIgnoreCase))
+            || (goalKey is null && goalCellKey is not null && string.Equals(_goalCellKey, goalCellKey, StringComparison.OrdinalIgnoreCase)
+                && _goal.DistanceTo(goal) <= 1f));
+
+    public static NpcDoorTrip Ensure(Node3D puppet)
+    {
+        if (puppet.GetNodeOrNull<NpcDoorTrip>(NodeName) is { } existing) return existing;
+        var trip = new NpcDoorTrip { Name = NodeName };
+        puppet.AddChild(trip);
+        return trip;
+    }
+
+    public static NpcDoorTrip? Of(Node3D puppet) =>
+        GodotObject.IsInstanceValid(puppet) ? puppet.GetNodeOrNull<NpcDoorTrip>(NodeName) : null;
+
+    public override void _EnterTree() => _puppet = GetParent<Node3D>();
+
+    public override void _ExitTree() => CancelTrip();
+
+    public bool StartToRef(string? goalKey, Vector3 goal, NavProfile? profile, float speed, Action? onArrived, Action? onFailed)
+    {
+        if (!ValidPuppet() || string.IsNullOrWhiteSpace(goalKey)) return false;
+        if (IsRunningTo(goalKey, null, goal)) return true;
+        CancelTrip();
+        _goalKey = goalKey;
+        _goalCellKey = null;
+        return Begin(profile, speed, NavService.PlanTrip(_puppet, goalKey, goal), goal, onArrived, onFailed);
+    }
+
+    public bool StartToCell(string? goalCellKey, Vector3 goal, NavProfile? profile, float speed, Action? onArrived, Action? onFailed)
+    {
+        if (!ValidPuppet() || string.IsNullOrWhiteSpace(goalCellKey)) return false;
+        if (IsRunningTo(null, goalCellKey, goal)) return true;
+        CancelTrip();
+        _goalKey = null;
+        _goalCellKey = goalCellKey;
+        return Begin(profile, speed, NavService.PlanTripToCell(_puppet, goalCellKey, goal), goal, onArrived, onFailed);
+    }
+
+    private bool Begin(NavProfile? profile, float speed, NavTrip? trip, Vector3 goal, Action? onArrived, Action? onFailed)
+    {
+        _profile = profile;
+        _speed = speed > 0f ? speed : NavWalker.DefaultSpeed;
+        _goal = goal;
+        _onArrived = onArrived;
+        _onFailed = onFailed;
+        _trip = trip;
+        _executor = new NavTripExecutor();
+        _retryAt = 0f;
+        if (!_executor.Start(trip))
+        {
+            Fail();
+            return false;
+        }
+        if (_executor.Status == NavTripStatus.Completed)
+        {
+            Arrive();
+            return true;
+        }
+        return WalkCurrentLeg() || RetryLater();
+    }
+
+    public override void _Process(double delta)
+    {
+        if (!ValidPuppet() || _trip is null) return;
+        _clock += (float)delta;
+        if (_executor.Status == NavTripStatus.Failed)
+        {
+            Fail();
+            return;
+        }
+        if (_executor.Status == NavTripStatus.WaitingForDoor)
+        {
+            CrossPendingDoor();
+            return;
+        }
+        if (_executor.CurrentLeg is not { } leg) return;
+        if (IsWalkerMoving()) return;
+        if (_clock < _retryAt) return;
+        WalkCurrentLeg();
+    }
+
+    private bool ValidPuppet() => _puppet is not null && GodotObject.IsInstanceValid(_puppet) && _puppet.IsInsideTree();
+
+    private bool IsWalkerMoving() =>
+        _puppet.GetNodeOrNull<NavWalker>(NavService.WalkerName) is { Moving: true } walker && GodotObject.IsInstanceValid(walker);
+
+    private bool WalkCurrentLeg()
+    {
+        if (_executor.CurrentLeg is not { } leg) return false;
+        var target = LegTarget(leg);
+        if (target is null) return RetryLater();
+        var walker = NavService.WalkTo(_puppet, target.Value, _speed, _profile, PathOwner.None);
+        if (walker is null) return RetryLater();
+        HookWalker(walker);
+        return true;
+    }
+
+    private Vector3? LegTarget(NavTripLeg leg)
+    {
+        if (!NavDoorTripPlan.HasExitDoor(leg)) return _goal;
+        return NavService.DoorCentroid(leg);
+    }
+
+    private void HookWalker(NavWalker walker)
+    {
+        walker.Arrived -= OnWalkerArrived;
+        walker.Arrived += OnWalkerArrived;
+        walker.Failed -= OnWalkerFailed;
+        walker.Failed += OnWalkerFailed;
+    }
+
+    private void UnhookWalker()
+    {
+        if (_puppet is null || !GodotObject.IsInstanceValid(_puppet)) return;
+        if (_puppet.GetNodeOrNull<NavWalker>(NavService.WalkerName) is not { } walker) return;
+        walker.Arrived -= OnWalkerArrived;
+        walker.Failed -= OnWalkerFailed;
+    }
+
+    private void OnWalkerArrived()
+    {
+        if (_executor.Status != NavTripStatus.WalkingLeg || _executor.CurrentLeg is not { } leg) return;
+        if (NavDoorTripPlan.Decide(leg, new NavDoorTripFacts(true, IsDoorOpen(leg), VerdictOf(leg))) == NavDoorTripStep.Blocked)
+        {
+            Fail();
+            return;
+        }
+        if (NavDoorTripPlan.HasExitDoor(leg) && NavDoorTripPlan.DecideAfterOpen(leg, OpenDoor(leg)) == NavDoorTripStep.Blocked)
+        {
+            Fail();
+            return;
+        }
+        AdvanceAfterLeg();
+    }
+
+    private void AdvanceAfterLeg()
+    {
+        var status = _executor.OnLegReached();
+        if (status == NavTripStatus.WaitingForDoor)
+        {
+            CrossPendingDoor();
+            return;
+        }
+        if (status == NavTripStatus.Completed)
+        {
+            Arrive();
+            return;
+        }
+        if (!WalkCurrentLeg() && _executor.Status == NavTripStatus.WalkingLeg) RetryLater();
+    }
+
+    private void OnWalkerFailed()
+    {
+        if (_executor.Status != NavTripStatus.WalkingLeg) return;
+        if (!_executor.OnLegFailed() || _executor.Status == NavTripStatus.Failed)
+        {
+            Fail();
+            return;
+        }
+        if (!WalkCurrentLeg()) RetryLater();
+    }
+
+    private bool RetryLater()
+    {
+        UnhookWalker();
+        _retryAt = _clock + RetrySeconds;
+        return false;
+    }
+
+    private DoorVerdict VerdictOf(NavTripLeg leg)
+    {
+        if (string.IsNullOrWhiteSpace(leg.ExitDoor)) return DoorVerdict.Passable;
+        var actorKey = _puppet.HasMeta(NpcPuppetMeta.RefKeyMeta) ? _puppet.GetMeta(NpcPuppetMeta.RefKeyMeta, "").AsString() : null;
+        return NavService.DoorVerdicts.DoorVerdictFor(leg.ExitDoor, string.IsNullOrWhiteSpace(actorKey) ? null : actorKey);
+    }
+
+    private bool IsDoorOpen(NavTripLeg leg) =>
+        !string.IsNullOrWhiteSpace(leg.ExitDoor) && ContainerLedger.Current.IsOpened(leg.ExitDoor);
+
+    private bool OpenDoor(NavTripLeg leg)
+    {
+        if (string.IsNullOrWhiteSpace(leg.ExitDoor)) return true;
+        if (IsDoorOpen(leg)) return true;
+        if (VerdictOf(leg) == DoorVerdict.Blocked) return false;
+        ContainerLedger.Current.MarkUnlocked(leg.ExitDoor, announce: false);
+        return Doors.TrySetOpen(leg.ExitDoor, true);
+    }
+
+    private void CrossPendingDoor()
+    {
+        if (_executor.CurrentLeg is not { } leg || _executor.PendingExitDoor is null) return;
+        var destinationDoor = leg.DestinationDoor;
+        var destinationCell = leg.DestinationCell;
+        if (!_executor.OnDoorCrossed(_executor.PendingExitDoor)) return;
+        if (string.IsNullOrWhiteSpace(destinationDoor))
+        {
+            ContinueAfterCrossing();
+            return;
+        }
+        var landing = NavService.TeleportLanding(destinationDoor);
+        if (landing is null)
+        {
+            Fail();
+            return;
+        }
+        LandAtTeleport(destinationCell, destinationDoor, landing.Value);
+        ContinueAfterCrossing();
+    }
+
+    private void LandAtTeleport(string? destinationCell, string destinationDoor, Transform3D landing)
+    {
+        var currentCell = NavService.CellKeyOfNode(_puppet);
+        var crossCell = !string.Equals(destinationCell, currentCell, StringComparison.OrdinalIgnoreCase);
+        var yaw = (float)landing.Basis.GetEuler().Y;
+        if (!crossCell)
+        {
+            _puppet.GlobalPosition = landing.Origin;
+            _puppet.GlobalRotation = new Vector3(_puppet.GlobalRotation.X, yaw, _puppet.GlobalRotation.Z);
+            return;
+        }
+        var tree = _puppet.GetTree();
+        if (tree?.CurrentScene is { } scene) CompanionCarry.Rescue(scene, false);
+        _puppet.GlobalPosition = landing.Origin;
+        _puppet.GlobalRotation = new Vector3(_puppet.GlobalRotation.X, yaw, _puppet.GlobalRotation.Z);
+        var holder = (Node?)CompanionCarry.Holder ?? tree?.Root;
+        if (!_puppet.IsInsideTree() && holder is not null) _puppet.Reparent(holder, true);
+        GD.Print($"[Nav] {_puppet.Name}: crossed door {destinationDoor} into cell {destinationCell} at {landing.Origin}.");
+    }
+
+    private void ContinueAfterCrossing()
+    {
+        if (_executor.Status == NavTripStatus.Completed || _executor.CurrentLegIndex >= _executor.TotalLegs)
+        {
+            Arrive();
+            return;
+        }
+        if (!WalkCurrentLeg()) RetryLater();
+    }
+
+    private void Arrive()
+    {
+        var arrived = _onArrived;
+        CancelTrip();
+        arrived?.Invoke();
+    }
+
+    private void Fail()
+    {
+        var failed = _onFailed;
+        CancelTrip();
+        failed?.Invoke();
+    }
+
+    private void CancelTrip()
+    {
+        UnhookWalker();
+        _trip = null;
+        _executor.Reset();
+        _goalKey = null;
+        _goalCellKey = null;
+        _onArrived = null;
+        _onFailed = null;
+    }
+
+    public void Stop()
+    {
+        CancelTrip();
+        if (ValidPuppet() && _puppet.GetNodeOrNull<NavWalker>(NavService.WalkerName) is { } walker && GodotObject.IsInstanceValid(walker))
+            walker.Stop();
+    }
+}

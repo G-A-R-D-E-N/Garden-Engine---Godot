@@ -1,0 +1,38 @@
+[gd_scene format=3 uid="uid://bd1uqwgtorncj"]
+
+[ext_resource type="Script" uid="uid://b0iqiovc8qtsx" path="res://scripts/Worldspace/PrewarSanctuary.cs" id="1_main"]
+[ext_resource type="PackedScene" path="res://scenes/play/Player.tscn" id="2_player"]
+[ext_resource type="FontFile" uid="uid://eamsnxnbx403" path="res://assets/UI/Fonts/RobotoCondensed-Regular.ttf" id="3_font"]
+[ext_resource type="Script" uid="uid://6dbcifq08uwc" path="res://scripts/Lighting/Environment/EnvironmentController.cs" id="4_environment"]
+
+[node name="PrewarSanctuary" type="Node3D" unique_id=547067836]
+script = ExtResource("1_main")
+
+[node name="Environment" type="Node3D" parent="." unique_id=309650040]
+script = ExtResource("4_environment")
+HostLiveClouds = true
+
+[node name="Player" parent="." unique_id=1907087596 instance=ExtResource("2_player")]
+
+[node name="Loading" type="CanvasLayer" parent="." unique_id=1122874719]
+layer = 10
+
+[node name="Shade" type="ColorRect" parent="Loading" unique_id=1473625485]
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+color = Color(0, 0, 0, 1)
+
+[node name="Text" type="Label" parent="Loading" unique_id=2056697914]
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+theme_override_fonts/font = ExtResource("3_font")
+theme_override_font_sizes/font_size = 36
+text = "LOADING"
+horizontal_alignment = 1
+vertical_alignment = 1
