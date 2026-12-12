@@ -1,0 +1,351 @@
+namespace OpenCw.Ui.Tests;
+
+using System.Text;
+using OpenCommonwealth.Editor;
+using Radicle.Interop;
+using Xunit;
+
+public sealed class EditorRadicleGatewayTests : IDisposable
+{
+    private readonly DirectoryInfo _data = Directory.CreateTempSubdirectory("gateway-tests-");
+    private readonly FormKey _masterFloat;
+    private readonly FormKey _masterShort;
+    private readonly FormKey _modOwn;
+    private readonly FormKey _secondFloat;
+
+    public EditorRadicleGatewayTests()
+    {
+        using (var master = PluginFile.Create("Master.esm"))
+        {
+            master.SetMasterFlag(true);
+            _masterFloat = Global(master, "MasterFloat", 'f', 1.5f);
+            _masterShort = Global(master, "MasterShort", 's', 3f);
+            master.Write(Path.Combine(_data.FullName, "Master.esm"));
+        }
+        using (var second = PluginFile.Create("Second.esm"))
+        {
+            second.SetMasterFlag(true);
+            _secondFloat = Global(second, "SecondFloat", 'f', 4f);
+            second.Write(Path.Combine(_data.FullName, "Second.esm"));
+        }
+        using (var session = RadicleEnvironment.Load(new[] { Path.Combine(_data.FullName, "Second.esm") }))
+        using (var mod = PluginFile.Create("Mod.esp"))
+        {
+            _modOwn = Global(mod, "ModLong", 'l', 7f);
+            mod.CopyRecordVersion(session, session.Winner(_secondFloat)!.Value);
+            mod.SetField(_secondFloat, Value, "6");
+            mod.Write(Path.Combine(_data.FullName, "Mod.esp"));
+        }
+        File.WriteAllLines(PluginList, new[] { "*Master.esm", "*Second.esm", "*Mod.esp" });
+    }
+
+    public void Dispose() => _data.Delete(true);
+
+    private const string Value = @"GLOB\Value";
+
+    private string PluginList => Path.Combine(_data.FullName, "plugins.txt");
+
+    private string ModPath => Path.Combine(_data.FullName, "Mod.esp");
+
+    [Fact]
+    public void EditsUndoRedoOverrideAndSaveRoundTripThroughRadicle()
+    {
+        var masterBytes = MasterBytes();
+        using var gateway = Loaded();
+        Assert.Throws<InvalidOperationException>(() => gateway.SelectActivePlugin("Master.esm"));
+        Assert.Equal(new[] { "Mod.esp" }, gateway.EditablePlugins());
+        gateway.SelectActivePlugin("Mod.esp");
+        Assert.False(gateway.ActivePluginIsAppended);
+
+        gateway.SetGlobal(_modOwn, "9");
+        Assert.True(gateway.IsDirty);
+        Assert.Equal("9", Row(gateway, _modOwn).Value);
+        gateway.Undo();
+        Assert.False(gateway.IsDirty);
+        Assert.Equal("7", Row(gateway, _modOwn).Value);
+        gateway.Redo();
+        Assert.True(gateway.IsDirty);
+
+        gateway.SetGlobal(_masterFloat, "2.5");
+        var overridden = Row(gateway, _masterFloat);
+        Assert.Equal(("2.5", "Mod.esp"), (overridden.Value, overridden.Plugin));
+        gateway.Undo();
+        Assert.Equal(("1.5", "Master.esm"), (Row(gateway, _masterFloat).Value, Row(gateway, _masterFloat).Plugin));
+        gateway.Redo();
+
+        Assert.DoesNotContain(gateway.Save(), f => f.Severity == "error");
+        Assert.False(gateway.IsDirty);
+        using (var saved = PluginFile.Read(ModPath))
+        {
+            Assert.Equal("9", saved.FieldText(_modOwn, Value));
+            Assert.Equal("2.5", saved.FieldText(_masterFloat, Value));
+            Assert.Equal(new[] { "Master.esm", "Second.esm" }, saved.Masters);
+            Assert.Equal("6", saved.FieldText(_secondFloat, Value));
+        }
+        Assert.Equal(masterBytes, MasterBytes());
+    }
+
+    [Fact]
+    public void UndoingAnOverrideRemovesTheMasterItAddedAndKeepsOtherOverrides()
+    {
+        using var gateway = Loaded();
+        gateway.SelectActivePlugin("Mod.esp");
+        gateway.SetGlobal(_masterShort, "4");
+        gateway.Undo();
+        Assert.Equal(("6", "Mod.esp"), (Row(gateway, _secondFloat).Value, Row(gateway, _secondFloat).Plugin));
+        gateway.Save();
+        using var saved = PluginFile.Read(ModPath);
+        Assert.Equal(new[] { "Second.esm" }, saved.Masters);
+        Assert.Equal("6", saved.FieldText(_secondFloat, Value));
+        Assert.False(saved.TryFieldText(_masterShort, Value, out _));
+        Assert.Equal("7", saved.FieldText(_modOwn, Value));
+    }
+
+    [Fact]
+    public void ANewLightPluginTakesTheOverrideAndRefusesExistingNames()
+    {
+        using var gateway = Loaded();
+        Assert.Throws<InvalidOperationException>(() => gateway.CreateActivePlugin(ModPath));
+        Assert.Contains("already exists", Assert.Throws<InvalidOperationException>(() => EditorRadicleGateway.CheckNewPlugin(ModPath)).Message);
+        Assert.Throws<InvalidOperationException>(() => gateway.CreateActivePlugin(Path.Combine(_data.FullName, "New.esm")));
+        var path = Path.Combine(_data.FullName, "New.esl");
+        gateway.CreateActivePlugin(path);
+        gateway.SetGlobal(_masterShort, "5");
+        gateway.Save();
+        using var session = RadicleEnvironment.Load(new[] { Path.Combine(_data.FullName, "Master.esm"), path });
+        Assert.Equal(Radicle.Interop.Native.PluginKind.Light, session.Plugins[1].Kind);
+        Assert.Equal("5", RecordFieldWinners.Read(session, Value).Single(v => v.Key == _masterShort).Text);
+    }
+
+    [Fact]
+    public void RecoveryWritesOnlyUnsavedEdits()
+    {
+        using var gateway = Loaded();
+        gateway.SelectActivePlugin("Mod.esp");
+        var folder = Path.Combine(_data.FullName, "recovery");
+        Assert.Null(gateway.WriteRecovery(folder));
+        gateway.SetGlobal(_modOwn, "1");
+        var path = gateway.WriteRecovery(folder);
+        using var recovered = PluginFile.Read(path!);
+        Assert.Equal("1", recovered.FieldText(_modOwn, Value));
+        using var original = PluginFile.Read(ModPath);
+        Assert.Equal("7", original.FieldText(_modOwn, Value));
+    }
+
+    [Fact]
+    public void APluginMissingFromPluginsTxtLoadsAfterTheLoadOrderWithItsOwnGlobals()
+    {
+        var workPath = Path.Combine(_data.FullName, "Work.esp");
+        FormKey workOwn;
+        using (var session = RadicleEnvironment.Load(new[] { Path.Combine(_data.FullName, "Master.esm") }))
+        using (var work = PluginFile.Create("Work.esp"))
+        {
+            work.CopyRecordVersion(session, session.Winner(_masterFloat)!.Value);
+            work.SetField(_masterFloat, Value, "8");
+            workOwn = Global(work, "WorkOwn", 's', 2f);
+            work.Write(workPath);
+        }
+        using (var orphan = PluginFile.Create("Orphan.esp"))
+        {
+            orphan.AddMaster("Gone.esm");
+            orphan.Write(Path.Combine(_data.FullName, "Orphan.esp"));
+        }
+        using (var flagged = PluginFile.Create("Flagged.esp"))
+        {
+            flagged.SetMasterFlag(true);
+            flagged.Write(Path.Combine(_data.FullName, "Flagged.esp"));
+        }
+
+        var order = EditorRadicleGateway.FromDataFolder(_data.FullName, PluginList, null);
+        Assert.Equal(new[] { "Orphan.esp", "Work.esp" }, order.Unlisted!.Select(Path.GetFileName).Order());
+        Assert.Contains("Gone.esm", Assert.Throws<InvalidOperationException>(() => EditorRadicleGateway.Appending(order, "Orphan.esp")).Message);
+
+        using var gateway = Loaded(EditorRadicleGateway.Appending(order, "Work.esp"));
+        Assert.Equal(new[] { "Orphan.esp" }, gateway.UnlistedPlugins());
+        Assert.Throws<InvalidOperationException>(() => gateway.SelectActivePlugin("Mod.esp"));
+        Assert.Throws<InvalidOperationException>(() => gateway.CreateActivePlugin(Path.Combine(_data.FullName, "Other.esp")));
+        gateway.SelectActivePlugin("Work.esp");
+        Assert.Equal((3, true), (gateway.LoadOrderCount, gateway.ActivePluginIsAppended));
+        Assert.Equal(("8", "Work.esp"), (Row(gateway, _masterFloat).Value, Row(gateway, _masterFloat).Plugin));
+        Assert.Equal(("2", "Work.esp"), (Row(gateway, workOwn).Value, Row(gateway, workOwn).Plugin));
+
+        gateway.SetGlobal(workOwn, "4");
+        gateway.SetGlobal(_masterShort, "5");
+        Assert.DoesNotContain(gateway.Save(), f => f.Severity == "error");
+        using (var saved = PluginFile.Read(workPath))
+        {
+            Assert.Equal("8", saved.FieldText(_masterFloat, Value));
+            Assert.Equal("4", saved.FieldText(workOwn, Value));
+            Assert.Equal("5", saved.FieldText(_masterShort, Value));
+        }
+        Assert.Contains(workPath, EditorRadicleGateway.FromDataFolder(_data.FullName, PluginList, null).Unlisted!);
+    }
+
+    [Fact]
+    public void AnMo2ProfileLoadsFromDataAndModsAndOffersOverwritePluginsTheProfileDoesNotActivate()
+    {
+        var mo2 = Directory.CreateTempSubdirectory("gateway-mo2-");
+        try
+        {
+            var data = Directory.CreateDirectory(Path.Combine(mo2.FullName, "Stock Folder", "Data")).FullName;
+            var mod = Directory.CreateDirectory(Path.Combine(mo2.FullName, "mods", "ModA")).FullName;
+            var overwrite = Directory.CreateDirectory(Path.Combine(mo2.FullName, "overwrite")).FullName;
+            var profile = Directory.CreateDirectory(Path.Combine(mo2.FullName, "profiles", "Test")).FullName;
+            File.WriteAllText(Path.Combine(mo2.FullName, "ModOrganizer.ini"), "selected_profile=Test\r\nbase_directory=%BASE_DIR%\r\n");
+            File.WriteAllText(Path.Combine(profile, "modlist.txt"), "+ModA\r\n");
+            File.WriteAllText(Path.Combine(profile, "plugins.txt"), "*Master.esm\r\n*Mod.esp\r\n");
+            File.WriteAllBytes(Path.Combine(data, "Fallout4.esm"), Array.Empty<byte>());
+            File.Copy(Path.Combine(_data.FullName, "Master.esm"), Path.Combine(data, "Master.esm"));
+            using (var active = PluginFile.Create("Mod.esp"))
+            {
+                active.AddMaster("Master.esm");
+                active.Write(Path.Combine(mod, "Mod.esp"));
+            }
+            using (var work = PluginFile.Create("Work.esp"))
+            {
+                work.AddMaster("Master.esm");
+                work.Write(Path.Combine(overwrite, "Work.esp"));
+            }
+
+            var order = EditorRadicleGateway.FromMo2(mo2.FullName, null);
+            Assert.Equal(new[] { Path.Combine(data, "Fallout4.esm"), Path.Combine(data, "Master.esm"), Path.Combine(mod, "Mod.esp") }, order.Paths);
+            Assert.Equal(new[] { Path.Combine(overwrite, "Work.esp") }, order.Unlisted);
+            Assert.Equal(overwrite, order.NewPluginFolder);
+        }
+        finally
+        {
+            mo2.Delete(true);
+        }
+    }
+
+    [Fact]
+    public void UnownedCreationClubPluginsAreNotProblemsButMissingActivePluginsAre()
+    {
+        var ccc = Path.Combine(_data.FullName, "Fallout4.ccc");
+        File.WriteAllLines(ccc, new[] { "ccNotOwned.esl" });
+        File.AppendAllLines(PluginList, new[] { "*Gone.esp" });
+        var problems = EditorRadicleGateway.FromDataFolder(_data.FullName, PluginList, ccc).Problems;
+        Assert.Contains(problems, p => p.StartsWith("Gone.esp", StringComparison.Ordinal));
+        Assert.DoesNotContain(problems, p => p.Contains("ccNotOwned", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void EveryChangeIsAnnounced()
+    {
+        using var gateway = new EditorRadicleGateway();
+        var changes = 0;
+        gateway.Changed += () => changes++;
+        var loading = gateway.BeginLoad(EditorRadicleGateway.FromDataFolder(_data.FullName, PluginList, null));
+        Assert.Equal(1, changes);
+        loading.Wait();
+        gateway.FinishLoad();
+        Assert.Equal(2, changes);
+        gateway.SelectActivePlugin("Mod.esp");
+        gateway.SetGlobal(_modOwn, "8");
+        gateway.Undo();
+        gateway.Redo();
+        gateway.Save();
+        Assert.Equal(7, changes);
+        Assert.Throws<InvalidOperationException>(() => gateway.Redo());
+        Assert.Equal(7, changes);
+        gateway.CreateActivePlugin(Path.Combine(_data.FullName, "New.esp"));
+        Assert.Equal(8, changes);
+    }
+
+    [Fact]
+    public void TheSummaryFollowsTheLoadAndTheEdits()
+    {
+        using var gateway = new EditorRadicleGateway();
+        Assert.Equal("No data loaded", gateway.Summary(0));
+        var loading = gateway.BeginLoad(EditorRadicleGateway.FromDataFolder(_data.FullName, PluginList, null));
+        Assert.Equal("Loading...", gateway.Summary(0));
+        loading.Wait();
+        gateway.FinishLoad();
+        Assert.Equal("3 plugins, 2 problems", gateway.Summary(2));
+        gateway.SelectActivePlugin("Mod.esp");
+        gateway.SetGlobal(_modOwn, "8");
+        Assert.Equal("3 plugins, 1 problem, unsaved edits", gateway.Summary(1));
+    }
+
+    [Fact]
+    public void AFailedLoadIsAnnouncedToo()
+    {
+        using var gateway = new EditorRadicleGateway();
+        var changes = 0;
+        gateway.Changed += () => changes++;
+        var loading = gateway.BeginLoad(new EditorLoadOrder(new[] { Path.Combine(_data.FullName, "Missing.esm") }, [], _data.FullName));
+        loading.Wait();
+        Assert.ThrowsAny<Exception>(gateway.FinishLoad);
+        Assert.Equal(2, changes);
+        Assert.False(gateway.IsLoading);
+    }
+
+    [Fact]
+    public void AnotherThreadIsRefused()
+    {
+        using var gateway = Loaded();
+        Exception? error = null;
+        var other = new Thread(() => error = Xunit.Record.Exception(() => gateway.Globals()));
+        other.Start();
+        other.Join();
+        Assert.IsType<InvalidOperationException>(error);
+    }
+
+    [Fact]
+    public void TheModelParsesValuesPerTypeAndExplainsRefusals()
+    {
+        Assert.True(GlobalsEditorModel.TryParse(GlobalType.Short, " 12 ", out var s, out _));
+        Assert.Equal("12", s);
+        Assert.False(GlobalsEditorModel.TryParse(GlobalType.Short, "2.5", out _, out var shortError));
+        Assert.Contains("-32768", shortError);
+        Assert.False(GlobalsEditorModel.TryParse(GlobalType.Long, "3000000000", out _, out _));
+        Assert.True(GlobalsEditorModel.TryParse(GlobalType.Float, "0.25", out var f, out _));
+        Assert.Equal("0.25", f);
+        Assert.False(GlobalsEditorModel.TryParse(GlobalType.Float, "NaN", out _, out _));
+        Assert.True(GlobalsEditorModel.TryParse(GlobalType.Boolean, "true", out var b, out _));
+        Assert.Equal("1", b);
+        Assert.False(GlobalsEditorModel.TryParse(GlobalType.Unknown, "1", out _, out _));
+
+        var model = new GlobalsEditorModel();
+        model.SetRows(new[]
+        {
+            new GlobalRow(new FormKey("Master.esm", 0x800), "Zeta", GlobalType.Float, "1", "Master.esm"),
+            new GlobalRow(new FormKey("Master.esm", 0x801), "alpha", GlobalType.Unknown, "1", "Master.esm"),
+        });
+        Assert.Equal(new[] { "alpha", "Zeta" }, model.Visible().Select(r => r.EditorId));
+        Assert.NotNull(model.WhyNotEditable(model.Visible()[1]));
+        model.ActivePlugin = "Mod.esp";
+        Assert.Null(model.WhyNotEditable(model.Visible()[1]));
+        Assert.NotNull(model.WhyNotEditable(model.Visible()[0]));
+        model.Filter = "zet";
+        model.LoadOrderCount = 16;
+        Assert.Equal("1 of 2 globals shown from 16 plugins. Editing Mod.esp (unsaved changes).", model.Status(true));
+        model.ActivePluginIsAppended = true;
+        Assert.Equal("1 of 2 globals shown from 17 plugins. Editing Mod.esp, added after the 16 plugins of the load order.", model.Status(false));
+    }
+
+    private EditorRadicleGateway Loaded(EditorLoadOrder? order = null)
+    {
+        var gateway = new EditorRadicleGateway();
+        gateway.BeginLoad(order ?? EditorRadicleGateway.FromDataFolder(_data.FullName, PluginList, null)).Wait();
+        gateway.FinishLoad();
+        return gateway;
+    }
+
+    private byte[] MasterBytes()
+    {
+        using var master = PluginFile.Read(Path.Combine(_data.FullName, "Master.esm"));
+        return master.ToBytes();
+    }
+
+    private static GlobalRow Row(EditorRadicleGateway gateway, FormKey key) => gateway.Globals().Single(r => r.Key == key);
+
+    private static FormKey Global(PluginFile plugin, string editorId, char type, float value)
+    {
+        var key = plugin.CreateRawRecord("GLOB");
+        plugin.SetSubrecordBytes(key, "EDID", Encoding.ASCII.GetBytes(editorId + "\0"));
+        plugin.SetSubrecordBytes(key, "FNAM", new[] { (byte)type });
+        plugin.SetSubrecordBytes(key, "FLTV", BitConverter.GetBytes(value));
+        return key;
+    }
+}

@@ -1,0 +1,106 @@
+<!-- 4.8.0-dev-double: from-source double-precision engine build, see NuGet.config. Must be opened and
+     run with the G-A-R-D-E-N/godot release editor (godot.*.editor.double.x86_64.mono); the stock
+     prebuilt editor will not run assemblies compiled against these packages. -->
+<Project Sdk="Godot.NET.Sdk/4.8.0-dev-double.412">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <EnableDynamicLoading>true</EnableDynamicLoading>
+    <RootNamespace>OpenCommonwealth</RootNamespace>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(IncludeProbes)' == '' And '$(OpenCwDevTools)' == 'true'">
+    <IncludeProbes>true</IncludeProbes>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="native\**" />
+    <None Remove="native\**" />
+    <EmbeddedResource Remove="native\**" />
+    <Compile Remove="OpenCw.Core\**" />
+    <None Remove="OpenCw.Core\**" />
+    <EmbeddedResource Remove="OpenCw.Core\**" />
+    <Compile Remove="OpenCw.World\**" />
+    <None Remove="OpenCw.World\**" />
+    <EmbeddedResource Remove="OpenCw.World\**" />
+    <Compile Remove="OpenCw.Combat\**" />
+    <None Remove="OpenCw.Combat\**" />
+    <EmbeddedResource Remove="OpenCw.Combat\**" />
+    <Compile Remove="OpenCw.Generators\**" />
+    <None Remove="OpenCw.Generators\**" />
+    <EmbeddedResource Remove="OpenCw.Generators\**" />
+    <Compile Remove="OpenCw.Papyrus\**" />
+    <None Remove="OpenCw.Papyrus\**" />
+    <EmbeddedResource Remove="OpenCw.Papyrus\**" />
+    <Compile Remove="OpenCw.Pipeline\**" />
+    <None Remove="OpenCw.Pipeline\**" />
+    <EmbeddedResource Remove="OpenCw.Pipeline\**" />
+    <Compile Remove="OpenCw.Ui\**" />
+    <None Remove="OpenCw.Ui\**" />
+    <EmbeddedResource Remove="OpenCw.Ui\**" />
+    <Compile Remove="tools\launcher\**" />
+    <Compile Remove="probes\OpenCw.Probes\vdbimport\**" />
+    <Compile Remove="probes\**\obj\**;probes\**\bin\**" />
+    <None Remove="probes\**\obj\**;probes\**\bin\**" />
+    <EmbeddedResource Remove="probes\**\obj\**;probes\**\bin\**" />
+    <Compile Remove="OpenCw.Simulation\**" />
+    <None Remove="OpenCw.Simulation\**" />
+    <EmbeddedResource Remove="OpenCw.Simulation\**" />
+    <Compile Remove="OpenCw.Dialogue\**" />
+    <None Remove="OpenCw.Dialogue\**" />
+    <EmbeddedResource Remove="OpenCw.Dialogue\**" />
+    <Compile Remove="OpenCw.Editor\*.cs;OpenCw.Editor\obj\**;OpenCw.Editor\bin\**" />
+    <None Remove="OpenCw.Editor\obj\**;OpenCw.Editor\bin\**" />
+  </ItemGroup>
+  <!-- Probe scenes and lab tests under tools/ and tests/ are dev-only: 845 files and 154k lines that
+       no shipped scene or runtime type uses. They compile only when a build opts in with
+       -p:OpenCwDevTools=true, which the CI workflows that run a res://tools or res://tests scene pass. -->
+  <ItemGroup Condition="'$(OpenCwDevTools)' != 'true'">
+    <Compile Remove="tools\**" />
+    <Compile Remove="tests\**" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(IncludeProbes)' != 'true'">
+    <Compile Remove="probes\**" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(Configuration)' == 'ExportRelease' Or '$(Configuration)' == 'ExportDebug'">
+    <Compile Remove="tools\**;tests\**;probes\**;addons\**;OpenCw.Editor\**" />
+  </ItemGroup>
+
+  <Import Project="native\radicle\bin\Radicle.props" Condition="Exists('native\radicle\bin\Radicle.props')" />
+  <ItemGroup>
+    <ProjectReference Include="$(RadicleSourceDir)/Radicle/bindings/csharp/Radicle.Interop/Radicle.Interop.csproj" Condition="'$(RadicleSourceDir)' != ''" />
+    <ProjectReference Include="OpenCw.Core\OpenCw.Core.csproj" />
+    <ProjectReference Include="OpenCw.World\OpenCw.World.csproj" />
+    <ProjectReference Include="OpenCw.Combat\OpenCw.Combat.csproj" />
+    <ProjectReference Include="OpenCw.Generators\OpenCw.Generators.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="OpenCw.Papyrus\OpenCw.Papyrus.csproj" />
+    <ProjectReference Include="OpenCw.Pipeline\OpenCw.Pipeline.csproj" />
+    <ProjectReference Include="OpenCw.Simulation\OpenCw.Simulation.csproj" />
+    <ProjectReference Include="OpenCw.Dialogue\OpenCw.Dialogue.csproj" />
+    <ProjectReference Include="OpenCw.Ui\OpenCw.Ui.csproj" />
+    <ProjectReference Include="OpenCw.Editor\OpenCw.Editor.csproj" Condition="'$(Configuration)' != 'ExportRelease' And '$(Configuration)' != 'ExportDebug'" />
+    <None Include="native\radicle\bin\*radicle.dll;native\radicle\bin\libradicle*.so" Link="%(Filename)%(Extension)"
+          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+  <Target Name="RequireRadicle" BeforeTargets="ResolveProjectReferences" Condition="'$(RadicleSourceDir)' == ''">
+    <Error Text="Radicle is not built. Run setup, or: cmake -S native/radicle -B native/radicle/build &amp;&amp; cmake --build native/radicle/build --config Release --target radicle_c" />
+  </Target>
+  <Target Name="RequireProbes" BeforeTargets="ResolveProjectReferences" Condition="'$(IncludeProbes)' == 'true'">
+    <PropertyGroup>
+      <ProbesSha Condition="Exists('$(MSBuildThisFileDirectory)probes/OpenCw.Probes/.probes-sha')">$([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)probes/OpenCw.Probes/.probes-sha').Trim())</ProbesSha>
+      <ProbesPin Condition="Exists('$(MSBuildThisFileDirectory)PROBES_COMMIT')">$([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)PROBES_COMMIT').Trim())</ProbesPin>
+    </PropertyGroup>
+    <Error Condition="'$(RequireProbes)' == 'true' And !Exists('$(MSBuildThisFileDirectory)probes/OpenCw.Probes/OpenCw.Probes.csproj')" Text="The probes are missing: check out G-A-R-D-E-N/Garden-Probes at opencw/probes/OpenCw.Probes, at the commit in opencw/PROBES_COMMIT." />
+    <Error Condition="'$(ProbesSha)' != '' And '$(ProbesPin)' != '' And '$(ProbesSha)' != '$(ProbesPin)' And '$(AllowProbesSkew)' != 'true'" Text="The probes at opencw/probes/OpenCw.Probes are at $(ProbesSha) but opencw/PROBES_COMMIT pins $(ProbesPin). Run opencw/tools/probes/link_probes.py again (move an export out of the way first), or build with -p:AllowProbesSkew=true." />
+  </Target>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Services/Rendering/Materials/solid_glass.tsv" />
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="OpenCw.Parity.Tests" />
+    <InternalsVisibleTo Include="OpenCw.Winding.Tests" />
+    <InternalsVisibleTo Include="Weather.Tests" />
+    <InternalsVisibleTo Include="OpenCw.Probes" />
+  </ItemGroup>
+</Project>
