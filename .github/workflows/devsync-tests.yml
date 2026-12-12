@@ -1,0 +1,153 @@
+name: devsync-tests
+
+on:
+  push:
+    branches: ["ci/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_NOLOGO: "1"
+
+jobs:
+  choose-runner:
+    name: Choose Linux runner (Colab if idle, else GitHub)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: garden-engine-ci
+    outputs:
+      linux_runner: ${{ steps.runner_pick.outputs.linux_runner }}
+    steps:
+      - name: Mint the CI app token for the runner list
+        id: app_token
+        if: ${{ vars.USE_COLAB_RUNNER == 'true' && vars.USE_CI_APP_TOKEN == 'true' && vars.CI_APP_ID != '' }}
+        continue-on-error: true
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ vars.CI_APP_ID }}
+          private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
+
+      - name: Pick idle Colab runner or spill to GitHub
+        id: runner_pick
+        env:
+          APP_TOKEN: ${{ steps.app_token.outputs.token }}
+          PAT_TOKEN: ${{ secrets.GE_PUBLIC_CI_TOKEN }}
+          USE_COLAB: ${{ vars.USE_COLAB_RUNNER }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          runner="ubuntu-24.04"
+          # Constraint: push only; private PRs arrive as ci/pr-* pushes and a public PR event must never reach a self-hosted runner.
+          if [ "$USE_COLAB" = "true" ] && [ "$EVENT_NAME" = "push" ]; then
+            idle=""
+            for tok in "$APP_TOKEN" "$PAT_TOKEN"; do
+              [ -n "$tok" ] || continue
+              if idle=$(GH_TOKEN="$tok" gh api "repos/${GITHUB_REPOSITORY}/actions/runners" \
+                --jq '[.runners[] | select(.status=="online" and .busy==false and (.labels | map(.name) | index("colab-linux")))] | length' 2>>"$RUNNER_TEMP/runners.err"); then
+                break
+              fi
+              idle=""
+            done
+            if [ -n "$idle" ]; then
+              echo "Idle Colab runners: $idle"
+              if [ "$idle" -gt 0 ]; then
+                runner="colab-linux"
+              fi
+            else
+              echo "::warning::Cannot list this repo's runners ($(tr '\n' ' ' < "$RUNNER_TEMP/runners.err" 2>/dev/null | cut -c1-200)); give the CI app or GE_PUBLIC_CI_TOKEN Administration read here. Sending 1 run in 4 to Colab."
+              if (( GITHUB_RUN_ID % 4 == 0 )); then
+                runner="colab-linux"
+              fi
+            fi
+          fi
+          echo "Selected Linux runner: $runner"
+          echo "linux_runner=$runner" >> "$GITHUB_OUTPUT"
+
+  devsync:
+    name: Dev sync engine tests (${{ matrix.os }})
+    needs: choose-runner
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-24.04]
+    runs-on: ${{ matrix.os == 'ubuntu-24.04' && (needs.choose-runner.outputs.linux_runner || 'ubuntu-24.04') || matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up .NET SDK
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.tool_cache }}/dotnet
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Restore NuGet cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.nuget/packages
+          key: nuget-devsync-${{ runner.os }}-${{ hashFiles('tests/DevSync.Tests/DevSync.Tests.csproj', 'tools/devsync/gui/GardenDevLauncher.csproj') }}
+          restore-keys: |
+            nuget-devsync-${{ runner.os }}-
+
+      - name: Detect the devsync sources
+        shell: bash
+        run: |
+          missing=()
+          for path in tests/DevSync.Tests/DevSync.Tests.csproj tools/devsync/sync_local.py tools/devsync/test_sync_local.py tools/devsync/gui/GardenDevLauncher.csproj; do
+            [ -f "$path" ] || missing+=("$path")
+          done
+          if [ ${#missing[@]} -ne 0 ]; then echo "::error::the devsync sources are missing from this export: ${missing[*]}"; exit 1; fi
+
+      - name: Dev sync tests
+        run: dotnet test tests/DevSync.Tests -c Debug
+
+      - name: Local sync tool Python tests
+        if: runner.os == 'Linux'
+        run: python3 -m unittest discover -s tools/devsync -p "test_*.py" -v
+
+      - name: Build the launcher
+        if: runner.os == 'Windows'
+        run: dotnet build tools/devsync/gui/GardenDevLauncher.csproj -c Release
+
+      - name: Local sync tool Python tests and launcher work preservation
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:GARDEN_DEV_LAUNCHER = (Resolve-Path 'tools/devsync/gui/bin/Release/net10.0-windows/win-x64/GardenDevLauncher.exe').Path
+          python -m unittest discover -s tools/devsync -p "test_*.py" -v
+
+  report:
+    name: Report to the private commit
+    needs: [devsync]
+    if: always() && !cancelled()
+    runs-on: ubuntu-24.04
+    environment: garden-engine-ci
+    steps:
+      - name: Post the result as a commit status on the private commit
+        env:
+          GH_TOKEN: ${{ secrets.GE_PUBLIC_CI_TOKEN }}
+          DEVSYNC_RESULT: ${{ needs.devsync.result }}
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          source=$(printf '%s\n' "$COMMIT_MSG" | sed -n 's/^Source-Commit: \([0-9a-f]\{40\}\)$/\1/p')
+          [ -n "$source" ] || { echo "::error::no Source-Commit trailer"; exit 1; }
+          if [ "$DEVSYNC_RESULT" != "success" ]; then
+            state=failure; description="failed: devsync ($DEVSYNC_RESULT)"
+          else
+            state=success; description="passed"
+          fi
+          retry() { for i in 1 2 3 4 5 6 7 8 9 10; do "$@" && return 0; [ "$i" -lt 10 ] || return 1; echo "::warning::status post try $i failed; retrying in 90s"; sleep 90; done; }
+          retry gh api "repos/G-A-R-D-E-N/Garden-Engine/statuses/$source" -f state="$state" \
+            -f context="public-ci/devsync-tests" -f target_url="$RUN_URL" -f description="${description:0:140}" >/dev/null
+          echo "$state posted for devsync-tests ($description)"
