@@ -1,0 +1,109 @@
+using System;
+using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using Godot;
+using OpenCommonwealth.Services;
+using OpenCommonwealth.Services.Interaction;
+using OpenCommonwealth.Services.Ui.Character;
+using OpenCommonwealth.Services.Ui.Records;
+using OpenCommonwealth.Services.Ui.Trade;
+using OpenCommonwealth.Simulation.Services;
+using RadicleKey = Radicle.Interop.FormKey;
+
+namespace OpenCommonwealth;
+
+internal static class RadicleCrimeFactions
+{
+    public static string? FactionOfKey(string key) => Read(key) is { Known: true, Faction: { } faction } ? RecordKey.Format(faction) : null;
+
+    /* Requires: a script override is keyed by actor reference key, so the reference key is asked first and the base key only when no override exists for the reference. */
+    public static string? FactionOfActor(string refKey, string baseKey) =>
+        CrimeLedger.Current.CrimeFactions.TryGet(refKey, out _) ? FactionOfKey(refKey) : FactionOfKey(baseKey);
+
+    /* Requires: key is an NPC_ base key or an actor reference key; a script override (SetCrimeFaction) is answered before any record is read. A placed reference whose base is a leveled actor, or a runtime-created reference, is answered through the NPC_ the live actor resolved to; anything else, an unreadable record or an unfollowable template is Known false. */
+    public static NpcCrimeFaction Read(string key)
+    {
+        if (CrimeLedger.Current.CrimeFactions.TryGet(key, out var stored)) return NpcTemplates.OverrideOf(stored, Parse);
+        return PlayRecordAccess.TryReadRecords(records =>
+        {
+            var direct = GameLoader.TryParseKey(key, out RadicleKey parsed) ? Resolve(records, parsed) : default;
+            return NpcTemplates.FirstKnown(direct, () => ViaRuntimeBase(records, key));
+        }, out var found, ex => GD.PushWarning($"RadicleCrimeFactions.Read record read failed: {ex.Message}")) ? found : default;
+    }
+
+    private static RadicleKey? Parse(string text) => GameLoader.TryParseKey(text, out RadicleKey key) ? (RadicleKey?)key : null;
+
+    private static NpcCrimeFaction Resolve(RecordSource records, RadicleKey key)
+    {
+        if (records.Winner(key) is not { } record) return default;
+        if (records.Info(record).Signature == "NPC_") return OfNpc(records, key);
+        if (records.Environment.PlacedReference(record).Base is not { } basis) return default;
+        return OfNpc(records, basis);
+    }
+
+    private static NpcCrimeFaction OfNpc(RecordSource records, RadicleKey npc)
+    {
+        if (records.Winner(npc) is not { } record || records.Info(record).Signature != "NPC_") return default;
+        var npcs = RadicleNpcRecords.For(records);
+        return NpcTemplates.CrimeFactionOf(npc, npcs, npcs.OwnCrimeFaction);
+    }
+
+    /* Requires: main thread and the record read lock held; the live actor's resolved key (NpcSnapshots.BaseKeyOf) must itself be an NPC_ record, otherwise the answer stays unknown. */
+    private static NpcCrimeFaction ViaRuntimeBase(RecordSource records, string key)
+    {
+        if (ActorRegistry.Find(key)?.Node is not { } node) return default;
+        var resolved = NpcPuppetMeta.BaseKeyOf(node);
+        return GameLoader.TryParseKey(resolved, out RadicleKey npc) ? OfNpc(records, npc) : default;
+    }
+}
+
+internal sealed class LiveFactionOwner : ILiveFactionOwner
+{
+    private readonly RadicleActorFactions _actors = new();
+
+    internal static bool IsPlayer(string actor) =>
+        GameLoader.HasLoadOrder && string.Equals(PlayerIdentity.PlayerRefKey, actor, StringComparison.OrdinalIgnoreCase);
+
+    public int? Rank(string actor, string faction) => IsPlayer(actor) ? PlayerOwnership.Rank(faction) : _actors.Rank(actor, faction);
+
+    public bool WriteRank(string actor, string faction, int rank) => IsPlayer(actor)
+        ? rank < 0 ? PlayerFactions.Current.Leave(faction) : PlayerFactions.Current.SetRank(faction, rank)
+        : rank < 0 ? ActorFactions.Current.Leave(actor, faction) : ActorFactions.Current.SetRank(actor, faction, rank);
+
+    public bool TryCrimeFaction(string actor, out string? faction)
+    {
+        var read = RadicleCrimeFactions.Read(actor);
+        faction = read is { Known: true, Faction: { } key } ? RecordKey.Format(key) : null;
+        return read.Known;
+    }
+
+    public bool SetCrimeFaction(string actor, string? faction)
+    {
+        CrimeLedger.Current.CrimeFactions.Set(actor, faction);
+        return true;
+    }
+
+    public int CrimeGold(string faction, bool violent) => CrimeLedger.Current.CrimeGold(faction, violent);
+
+    public bool ModifyCrimeGold(string faction, int delta, bool violent) => CrimeLedger.Current.ModifyCrimeGold(faction, delta, violent);
+}
+
+internal static class CrimeHostWiring
+{
+    /* Requires: runs once at assembly load; every seam is lazy, so nothing reads a record or a node until a crime is reported. */
+    [ModuleInitializer]
+    internal static void Install()
+    {
+        RecordCrimeFacts.DefaultNpcFaction = RadicleCrimeFactions.FactionOfKey;
+        CrimeLedger.Current.Witnesses ??= new GodotWitnessSource();
+        CrimeLedger.Current.Formula ??= CrimeLedger.BountyFor;
+        ActivationDispatcher.Dispatched ??= TrespassHost.OnDispatched;
+    }
+}
+
+public sealed class GodotWitnessSource : IWitnessSource
+{
+    private readonly CrimeWitnessService _service = new(RadicleCrimeFactions.FactionOfActor, CrimeWitnessService.IgnoresStealing);
+
+    public IReadOnlyList<WitnessCandidate> Candidates() => _service.Candidates();
+}
