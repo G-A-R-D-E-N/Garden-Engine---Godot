@@ -1,0 +1,467 @@
+using System;
+using System.Collections.Generic;
+using Godot;
+using OpenCommonwealth.Services.Graphics;
+using OpenCommonwealth.Services.Interaction;
+using OpenCommonwealth.Services.Ui.Looks;
+
+namespace OpenCommonwealth;
+
+internal interface ICharGenCameraPose
+{
+    const string NodeName = "CharGenMirrorChoreography";
+    bool IsSwapping { get; }
+    float SwapProgress { get; }
+    bool IsExitingMirror { get; }
+    float ExitHandoffProgress { get; }
+}
+
+public readonly struct CameraPose
+{
+    public readonly Vector3 Offset;
+    public readonly float PoseFovDeg;
+    public readonly float LookScale;
+    public readonly float YawLimit;
+    public readonly bool BodyVisible;
+    public readonly bool AllowsMovement;
+    public readonly bool AimsAtFocus;
+
+    public CameraPose(
+        Vector3 offset,
+        float fov = 75f,
+        float lookScale = 1f,
+        float yawLimit = 0f,
+        bool bodyVisible = false,
+        bool allowsMovement = true,
+        bool aimsAtFocus = false)
+    {
+        Offset = offset;
+        PoseFovDeg = fov;
+        LookScale = lookScale;
+        YawLimit = yawLimit;
+        BodyVisible = bodyVisible;
+        AllowsMovement = allowsMovement;
+        AimsAtFocus = aimsAtFocus;
+    }
+}
+
+public static class CameraPoses
+{
+    public const float AimFov = CameraPoseRules.AimFov;
+    public const float MinVisibleBodyDistance = CameraPoseRules.MinVisibleBodyDistance;
+
+    public static float BaseFov { get; set; } = (float)GraphicsOptions.DefaultVerticalFov;
+
+    public static float Scaled(float poseFov) => (float)GraphicsOptions.PoseFov(poseFov, BaseFov);
+
+    public static bool ShouldShowBody(CameraPose pose, bool transitioning, float eyeToCameraDistance) =>
+        CameraPoseRules.ShouldShowBody(pose.BodyVisible, pose.AimsAtFocus, transitioning, eyeToCameraDistance);
+
+    public static CameraPose For(CameraMode mode, float thirdDistance, float thirdHeight, bool furnitureThirdPerson = false)
+    {
+        var spec = CameraPoseRules.For(
+            mode,
+            thirdDistance,
+            thirdHeight,
+            furnitureThirdPerson,
+            CharGenCamera.DefaultDistance,
+            CharGenCamera.DefaultFov);
+        return new CameraPose(
+            new Vector3(spec.Offset.X, spec.Offset.Y, spec.Offset.Z),
+            spec.PoseFovDeg,
+            spec.LookScale,
+            spec.YawLimit,
+            spec.BodyVisible,
+            spec.AllowsMovement,
+            spec.AimsAtFocus);
+    }
+}
+
+internal sealed class CharGenCameraHost
+{
+    private float _orbitYaw;
+    private CharGenCameraState? _state;
+    private Node3D? _lightRig;
+    private readonly List<(OmniLight3D Light, Vector3 Offset, double Energy)> _lights = new();
+    private Camera3D? _boundCamera;
+    private CameraAttributes? _previousCameraAttributes;
+    private CameraAttributesPractical? _swapDofAttributes;
+    private bool _dofApplied;
+    private bool _exitHandoffCaptured;
+    private Transform3D _exitStartTransform;
+    private float _exitStartFov;
+
+    internal void PrepareEnter(CharGenCameraState? state)
+    {
+        _orbitYaw = 0f;
+        _state = state;
+        _exitHandoffCaptured = false;
+    }
+
+    internal void EnsureLightRig(Node3D host, Node3D subject, float cameraRadius)
+    {
+        if (!host.IsInsideTree() || !GodotObject.IsInstanceValid(subject)) return;
+        if (_lightRig is not null && GodotObject.IsInstanceValid(_lightRig))
+        {
+            UpdateLightRig(host, subject, cameraRadius);
+            return;
+        }
+        var rig = new Node3D { Name = "CharGenLightRig", TopLevel = true };
+        var key = new OmniLight3D
+        {
+            Name = "CharGenKeyLight",
+            LightColor = new Color(1.0f, 0.91f, 0.76f),
+            LightEnergy = 3.20f,
+            OmniRange = 6.0f,
+            OmniAttenuation = 1.0f,
+            ShadowEnabled = false,
+            Position = new Vector3(-0.75f, 1.92f, -0.95f),
+        };
+        var fill = new OmniLight3D
+        {
+            Name = "CharGenFillLight",
+            LightColor = new Color(0.96f, 0.93f, 0.88f),
+            LightEnergy = 1.55f,
+            OmniRange = 5.5f,
+            OmniAttenuation = 1.1f,
+            ShadowEnabled = false,
+            Position = new Vector3(0.95f, 1.62f, -0.88f),
+        };
+        var rim = new OmniLight3D
+        {
+            Name = "CharGenRimLight",
+            LightColor = new Color(1.0f, 0.94f, 0.82f),
+            LightEnergy = 1.45f,
+            OmniRange = 5.0f,
+            OmniAttenuation = 1.1f,
+            ShadowEnabled = false,
+            Position = new Vector3(0.45f, 2.10f, 0.95f),
+        };
+        rig.AddChild(key);
+        rig.AddChild(fill);
+        rig.AddChild(rim);
+        host.AddChild(rig);
+        _lightRig = rig;
+        _lights.Clear();
+        foreach (var light in new[] { key, fill, rim }) _lights.Add((light, light.Position, light.LightEnergy));
+        UpdateLightRig(host, subject, cameraRadius);
+    }
+
+    internal bool Orbit(float deltaRadians, Node3D host, Camera3D? camera, Node3D? subject, float cameraRadius)
+    {
+        if (!float.IsFinite(deltaRadians)) return true;
+        _orbitYaw = CharGenCamera.ClampOrbitYaw(_orbitYaw + deltaRadians);
+        return PositionCamera(host, camera, subject, cameraRadius);
+    }
+
+    internal bool TickAndPosition(float dt, Node3D host, Camera3D? camera, Node3D? subject, float cameraRadius)
+    {
+        _state?.Tick(dt);
+        return PositionCamera(host, camera, subject, cameraRadius);
+    }
+
+    internal bool PositionCamera(Node3D host, Camera3D? camera, Node3D? subject, float cameraRadius)
+    {
+        if (!host.IsInsideTree() || camera == null || !GodotObject.IsInstanceValid(camera) || !camera.IsInsideTree())
+            return true;
+        if (subject == null || !GodotObject.IsInstanceValid(subject)) return false;
+        if (!subject.IsInsideTree()) return true;
+
+        var origin = subject.GlobalPosition;
+        var choreo = subject.GetNodeOrNull<Node>(ICharGenCameraPose.NodeName) as ICharGenCameraPose;
+        if (choreo?.IsExitingMirror == true)
+        {
+            UpdateExitHandoff(host, camera, subject, choreo.ExitHandoffProgress);
+            return true;
+        }
+        _exitHandoffCaptured = false;
+
+        var spec = _state?.CurrentSpec ?? new CharGenCameraZoomSpec(
+            CharGenCamera.DefaultDistance,
+            CharGenCamera.DefaultCameraHeight,
+            CharGenCamera.DefaultTargetHeight,
+            CharGenCamera.DefaultFov);
+        var lateralOffset = _state?.LateralPanOffset ?? 0f;
+        bool headFocus = spec.TargetHeight >= 1.4f;
+        bool hasFocusBone = TryGetFocusBoneWorldPosition(subject, headFocus, out var focusWorld);
+        var frame = CharGenCamera.ComputeFocusedFrame(
+            (float)origin.X,
+            (float)origin.Y,
+            (float)origin.Z,
+            (float)focusWorld.X,
+            (float)focusWorld.Y,
+            (float)focusWorld.Z,
+            hasFocusBone,
+            (float)subject.GlobalRotation.Y,
+            _orbitYaw,
+            spec,
+            lateralOffset);
+        camera.Fov = CameraPoses.Scaled(spec.Fov);
+        var lookAt = new Vector3(frame.TargetX, frame.TargetY, frame.TargetZ);
+        var desired = new Vector3(frame.PositionX, frame.PositionY, frame.PositionZ);
+        float probeRadius = headFocus ? cameraRadius : Mathf.Min(cameraRadius, 0.08f);
+        if (!headFocus)
+            lookAt.Y = (float)(origin.Y + 0.94);
+        var resolved = ResolvePosition(host, lookAt, desired, probeRadius);
+        if (headFocus)
+        {
+            if (resolved.DistanceTo(lookAt) < 0.45f)
+            {
+                var right = lookAt - desired;
+                right.Y = 0f;
+                right = right.LengthSquared() > 1e-6f ? right.Normalized().Cross(Vector3.Up) : Vector3.Right;
+                var nudged = ResolvePosition(host, lookAt, desired + right * 0.28f, cameraRadius);
+                if (nudged.DistanceTo(lookAt) > resolved.DistanceTo(lookAt))
+                    resolved = nudged;
+            }
+            if (resolved.Y < lookAt.Y - 0.12f)
+                resolved.Y = (float)(lookAt.Y - 0.12);
+        }
+        else
+        {
+            float desiredDist = (float)desired.DistanceTo(lookAt);
+            float bestDist = (float)resolved.DistanceTo(lookAt);
+            if (bestDist < desiredDist * 0.85f)
+            {
+                var baseOffset = desired - lookAt;
+                ReadOnlySpan<float> candidateAngles = [0.38f, -0.38f, 0.70f, -0.70f, 1.02f, -1.02f];
+                foreach (var angle in candidateAngles)
+                {
+                    var rotated = new Basis(Vector3.Up, angle) * baseOffset;
+                    var candidate = ResolvePosition(host, lookAt, lookAt + rotated, probeRadius);
+                    float dist = (float)candidate.DistanceTo(lookAt);
+                    if (dist > bestDist + 0.05f)
+                    {
+                        bestDist = dist;
+                        resolved = candidate;
+                        if (bestDist >= desiredDist * 0.85f)
+                            break;
+                    }
+                }
+            }
+            if (bestDist < desiredDist * 0.95f)
+            {
+                float neededFov = Mathf.RadToDeg(2f * Mathf.Atan(1.02f / Mathf.Max(0.45f, bestDist)));
+                float baseFov = CameraPoses.Scaled(spec.Fov);
+                camera.Fov = Math.Clamp(MathF.Max(baseFov, neededFov), baseFov, 92f);
+            }
+        }
+        camera.GlobalPosition = resolved;
+        UpdateLightRig(host, subject, cameraRadius, 1f);
+        UpdateSwapRackFocus(camera, choreo, (float)resolved.DistanceTo(lookAt));
+        if (camera.GlobalPosition.DistanceSquaredTo(lookAt) < 0.0001f) return true;
+        camera.LookAt(lookAt, Vector3.Up);
+        return true;
+    }
+
+    private void UpdateExitHandoff(Node3D host, Camera3D camera, Node3D subject, float progress)
+    {
+        if (!_exitHandoffCaptured)
+        {
+            _exitStartTransform = camera.GlobalTransform;
+            _exitStartFov = (float)camera.Fov;
+            _exitHandoffCaptured = true;
+        }
+        RestoreCameraAttributes(camera);
+        float s = CameraPoseRules.ComputeExitHandoffWeight(progress);
+
+        var forward = -subject.GlobalTransform.Basis.Orthonormalized().Z;
+        forward.Y = 0f;
+        forward = forward.LengthSquared() > 1e-6f ? forward.Normalized() : Vector3.Forward;
+
+        var targetPos = TryGetFocusBoneWorldPosition(subject, headFocus: true, out var headWorld)
+            ? headWorld + forward * 0.04f
+            : host.GlobalPosition;
+        var targetBasis = Basis.LookingAt(forward, Vector3.Up).Orthonormalized();
+        var startBasis = _exitStartTransform.Basis.Orthonormalized();
+        float targetFov = CameraPoses.Scaled(CameraPoses.For(CameraMode.FirstPerson, 0f, 0f).PoseFovDeg);
+
+        camera.GlobalPosition = _exitStartTransform.Origin.Lerp(targetPos, s);
+        camera.GlobalBasis = startBasis.Slerp(targetBasis, s);
+        camera.Fov = Mathf.Lerp(_exitStartFov, targetFov, s);
+        UpdateLightRig(host, subject, 0.15f, 1f - s);
+
+        if (subject.GetNodeOrNull<Node3D>("Body") is { } body && GodotObject.IsInstanceValid(body))
+            body.Visible = s < 0.85f;
+    }
+
+    private void UpdateSwapRackFocus(Camera3D camera, ICharGenCameraPose? choreo, float focusDistance)
+    {
+        if (choreo?.IsSwapping == true)
+        {
+            _boundCamera = camera;
+            if (!_dofApplied)
+            {
+                _previousCameraAttributes = camera.Attributes;
+                _swapDofAttributes = BuildSwapDofAttributes(camera);
+                camera.Attributes = _swapDofAttributes;
+                _dofApplied = true;
+            }
+            if (_swapDofAttributes is not null)
+            {
+                float pulse = MathF.Sin(choreo.SwapProgress * MathF.PI);
+                float dist = MathF.Max(0.45f, focusDistance);
+                _swapDofAttributes.DofBlurFarEnabled = true;
+                _swapDofAttributes.DofBlurNearEnabled = true;
+                _swapDofAttributes.DofBlurFarDistance = Mathf.Lerp(dist + 0.55f, dist + 0.18f, pulse);
+                _swapDofAttributes.DofBlurNearDistance = MathF.Max(0.15f, Mathf.Lerp(dist - 0.45f, dist - 0.15f, pulse));
+                _swapDofAttributes.DofBlurFarTransition = 0.65f;
+                _swapDofAttributes.DofBlurNearTransition = 0.45f;
+                _swapDofAttributes.DofBlurAmount = Mathf.Lerp(0.02f, 0.14f, pulse);
+            }
+            return;
+        }
+        RestoreCameraAttributes(camera);
+    }
+
+    private static CameraAttributesPractical BuildSwapDofAttributes(Camera3D camera)
+    {
+        var source = camera.Attributes as CameraAttributesPractical
+            ?? (camera.GetTree()?.CurrentScene?.FindChild("WorldEnvironment", true, false) as WorldEnvironment)?.CameraAttributes as CameraAttributesPractical;
+        var attrs = source is not null
+            ? (CameraAttributesPractical)source.Duplicate()
+            : new CameraAttributesPractical();
+        attrs.DofBlurFarEnabled = true;
+        attrs.DofBlurNearEnabled = true;
+        attrs.DofBlurAmount = 0.02f;
+        return attrs;
+    }
+
+    private void RestoreCameraAttributes(Camera3D? camera)
+    {
+        if (!_dofApplied) return;
+        var target = camera ?? _boundCamera;
+        if (target is not null && GodotObject.IsInstanceValid(target))
+            target.Attributes = _previousCameraAttributes is not null && GodotObject.IsInstanceValid(_previousCameraAttributes)
+                ? _previousCameraAttributes
+                : null;
+        if (_swapDofAttributes is not null && GodotObject.IsInstanceValid(_swapDofAttributes))
+            _swapDofAttributes.Dispose();
+        _previousCameraAttributes = null;
+        _swapDofAttributes = null;
+        _boundCamera = null;
+        _dofApplied = false;
+    }
+
+    internal void Release()
+    {
+        RestoreCameraAttributes(null);
+        _exitHandoffCaptured = false;
+        if (_lightRig is not null)
+        {
+            if (GodotObject.IsInstanceValid(_lightRig))
+            {
+                _lightRig.GetParent()?.RemoveChild(_lightRig);
+                _lightRig.QueueFree();
+            }
+            _lightRig = null;
+            _lights.Clear();
+        }
+        _state = null;
+        _orbitYaw = 0f;
+    }
+
+    internal static void AvoidObstacles(Node3D host, Camera3D camera, float cameraRadius)
+    {
+        if (!GodotObject.IsInstanceValid(host) || !GodotObject.IsInstanceValid(camera) || !host.IsInsideTree() || !camera.IsInsideTree())
+            return;
+        Vector3 motion = camera.GlobalPosition - host.GlobalPosition;
+        if (motion.LengthSquared() < 0.0001f) return;
+        if (host.GetWorld3D() is not { } world || host.GetParentOrNull<CharacterBody3D>() is not { } player || !player.IsInsideTree())
+            return;
+        using var shape = new SphereShape3D { Radius = Mathf.Max(0.01f, cameraRadius) };
+        using var query = new PhysicsShapeQueryParameters3D
+        {
+            Shape = shape,
+            Transform = new Transform3D(Basis.Identity, host.GlobalPosition),
+            Motion = motion,
+            CollisionMask = player.CollisionMask,
+            Exclude = new Godot.Collections.Array<Rid> { player.GetRid() },
+        };
+        if (world.DirectSpaceState is not { } space) return;
+        var fractions = space.CastMotion(query);
+        if (fractions.Length > 0) camera.GlobalPosition = host.GlobalPosition + motion * fractions[0];
+    }
+
+    private void UpdateLightRig(Node3D host, Node3D subject, float cameraRadius, float energyScale = 1f)
+    {
+        if (_lightRig is null || !GodotObject.IsInstanceValid(_lightRig) || !_lightRig.IsInsideTree() || !subject.IsInsideTree())
+            return;
+        bool hasHead = TryGetFocusBoneWorldPosition(subject, headFocus: true, out var headWorld);
+        var anchor = hasHead
+            ? new Vector3(headWorld.X, subject.GlobalPosition.Y, headWorld.Z)
+            : subject.GlobalPosition;
+        _lightRig.GlobalPosition = anchor;
+        _lightRig.GlobalRotation = new Vector3(0f, subject.GlobalRotation.Y, 0f);
+        var face = hasHead
+            ? headWorld
+            : anchor + Vector3.Up * CharGenCamera.DefaultTargetHeight;
+        var yaw = new Basis(Vector3.Up, subject.GlobalRotation.Y);
+        foreach (var (light, offset, energy) in _lights)
+        {
+            if (!GodotObject.IsInstanceValid(light) || !light.IsInsideTree()) continue;
+            var designed = anchor + yaw * offset;
+            var placed = ResolvePosition(host, face, designed, cameraRadius);
+            light.GlobalPosition = placed;
+            light.LightEnergy = CameraPoseRules.ComputeAttenuatedLightEnergy(
+                energy,
+                face.DistanceTo(designed),
+                face.DistanceTo(placed),
+                light.OmniAttenuation,
+                energyScale);
+        }
+    }
+
+    private static Vector3 ResolvePosition(Node3D host, Vector3 pivot, Vector3 desired, float cameraRadius)
+    {
+        if (!host.IsInsideTree()) return desired;
+        Vector3 motion = desired - pivot;
+        float desiredLength = (float)motion.Length();
+        if (desiredLength < 0.0001f) return desired;
+        var world = host.GetWorld3D();
+        if (world is null || host.GetParentOrNull<CharacterBody3D>() is not { } player || !player.IsInsideTree()) return desired;
+        using var shape = new SphereShape3D { Radius = Mathf.Max(0.01f, cameraRadius) };
+        using var query = new PhysicsShapeQueryParameters3D
+        {
+            Shape = shape,
+            Transform = new Transform3D(Basis.Identity, pivot),
+            Motion = motion,
+            CollisionMask = player.CollisionMask,
+            Exclude = new Godot.Collections.Array<Rid> { player.GetRid() },
+        };
+        if (world.DirectSpaceState is not { } space) return desired;
+        var fractions = space.CastMotion(query);
+        if (fractions.Length == 0) return desired;
+        float distance = CharGenCamera.ApplyClearance(desiredLength, (float)fractions[0]);
+        return pivot + motion.Normalized() * distance;
+    }
+
+    private static bool TryGetFocusBoneWorldPosition(Node3D subject, bool headFocus, out Vector3 worldPos)
+    {
+        worldPos = Vector3.Zero;
+        if (subject.GetNodeOrNull<Skeleton3D>("Body/Model/Skeleton3D") is not { } skeleton || !skeleton.IsInsideTree())
+            return false;
+        int bone = headFocus
+            ? FindFirstBone(skeleton, "Head", "HEAD")
+            : FindFirstBone(skeleton, "Pelvis", "COM", "Head", "HEAD");
+        if (bone < 0) return false;
+        var pos = skeleton.ToGlobal(skeleton.GetBoneGlobalPose(bone).Origin);
+        if (!float.IsFinite((float)pos.X) || !float.IsFinite((float)pos.Y) || !float.IsFinite((float)pos.Z))
+            return false;
+        float relY = (float)(pos.Y - subject.GlobalPosition.Y);
+        if (!CameraPoseRules.IsValidFocusBoneHeight(relY, headFocus))
+            return false;
+        worldPos = pos;
+        return true;
+    }
+
+    private static int FindFirstBone(Skeleton3D skeleton, params string[] names)
+    {
+        foreach (var name in names)
+        {
+            int idx = skeleton.FindBone(name);
+            if (idx >= 0) return idx;
+        }
+        return -1;
+    }
+}

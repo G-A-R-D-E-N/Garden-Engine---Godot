@@ -1,0 +1,134 @@
+using System;
+using System.Collections.Generic;
+using OpenCommonwealth.Services.Dialogue;
+using OpenCommonwealth.Services.Ui.Dialogs;
+using Radicle.Interop;
+using Xunit;
+using DialogueInfo = Radicle.Interop.DialogueInfo;
+
+namespace OpenCw.Ui.Tests;
+
+public sealed class DialogueCameraAndBarkTests
+{
+    private static readonly FormKey Npc = new("Fallout4.esm", 0x19FD9);
+    private static readonly FormKey Player = new("Fallout4.esm", 0x7);
+
+    private static FormKey Key(uint id) => new("Fallout4.esm", id);
+
+    private static DialogueInfoData Info(uint id, string text, string subtype = "GREE", bool player = false)
+    {
+        var responses = new List<DialogueResponse> { new(null, Key(0x900), 1, 0, 0, 0, 0, new DialogueText(Radicle.Interop.Native.NameKind.Inline, text, 0), null, null) };
+        var info = new DialogueInfo(null, null, null, null, null, null, null, null, null, new DialogueText(Radicle.Interop.Native.NameKind.Absent, null, 0), responses, []);
+        return new DialogueInfoData(Key(id), info, [text], null, [], null, player);
+    }
+
+    private static DialogueTopicData Topic(uint id, string subtype, params DialogueInfoData[] infos) =>
+        new(Key(id), subtype, DialogueConversation.MiscCategory, subtype, 0, infos);
+
+    private sealed class FakeRecords : IDialogueRecords
+    {
+        private readonly IReadOnlyList<DialogueTopicData> _topics;
+
+        public FakeRecords(params DialogueTopicData[] topics) => _topics = topics;
+
+        public DialogueCameraSettings CameraSettings { get; set; } = DialogueCameraSettings.Default;
+
+        public string SpeakerName(FormKey npc) => "Tester";
+
+        public FormKey? VoiceType(FormKey npc) => null;
+
+        public IReadOnlyList<DialogueTopicData> Topics(FormKey npc) => _topics;
+
+        public bool Eligible(FormKey npc, DialogueInfoData info) => true;
+    }
+
+    [Fact]
+    public void Settings_read_GMST_values_and_keep_defaults_for_missing()
+    {
+        var values = new Dictionary<string, double?>
+        {
+            ["fDialogueCameraHeight"] = 1.5,
+            ["fDialogueCameraFOV"] = 70,
+            ["fDialogueCameraMaxDistance"] = 4,
+            ["fBarkCombatCooldown"] = 5,
+        };
+        var read = DialogueCameraSettings.Read(name => values.GetValueOrDefault(name));
+        Assert.Equal(1.5f, read.LookHeightValue);
+        Assert.Equal(70f, read.FovDegValue);
+        Assert.Equal(4f, read.MaxDistanceValue);
+        Assert.Equal(5f, read.CombatCooldownValue);
+        Assert.Equal(DialogueCameraSettings.Default.GreetingCooldownValue, read.GreetingCooldownValue);
+    }
+
+    [Fact]
+    public void Planner_cuts_to_player_shot_when_player_speaks_and_exits_beyond_range()
+    {
+        var settings = DialogueCameraSettings.Default with { FovDeg = 60f };
+        var npcShot = DialogueCameraPlanner.Plan(settings, false, 3f);
+        var playerShot = DialogueCameraPlanner.Plan(settings, true, 3f);
+        Assert.False(npcShot.LookAtPlayer);
+        Assert.True(playerShot.LookAtPlayer);
+        Assert.Equal(60f, playerShot.FovDeg);
+        Assert.True(DialogueCameraPlanner.Plan(settings, false, settings.MaxDistanceValue + 1f).Exit);
+        Assert.True(DialogueCameraPlanner.Plan(settings, false, float.NaN).Exit);
+    }
+
+    [Fact]
+    public void Planner_uses_frontal_shot_when_actors_are_too_close()
+    {
+        var shot = DialogueCameraPlanner.Plan(null, true, 0.5f);
+        Assert.Equal(0f, shot.Side);
+        Assert.Equal(0f, shot.Back);
+        Assert.False(shot.Exit);
+    }
+
+    [Fact]
+    public void Bark_scheduler_enforces_per_kind_cooldown_and_cancel()
+    {
+        var scheduler = new BarkScheduler(DialogueCameraSettings.Default with { GreetingCooldown = 10f });
+        Assert.True(scheduler.TryTake("ref", BarkKind.Greeting, 0));
+        Assert.False(scheduler.TryTake("ref", BarkKind.Greeting, 5));
+        Assert.True(scheduler.TryTake("ref", BarkKind.Combat, 5));
+        Assert.True(scheduler.TryTake("other", BarkKind.Greeting, 5));
+        scheduler.Cancel("ref", BarkKind.Greeting);
+        Assert.True(scheduler.TryTake("ref", BarkKind.Greeting, 6));
+    }
+
+    [Fact]
+    public void Bark_kinds_map_to_DIAL_subtypes()
+    {
+        Assert.Equal("GREE", BarkKindRules.CodeFor(BarkKind.Greeting));
+        Assert.Equal("GOOD", BarkKindRules.CodeFor(BarkKind.Goodbye));
+        Assert.Equal("COMT", BarkKindRules.CodeFor(BarkKind.Combat));
+        Assert.Equal("IDLE", BarkKindRules.CodeFor(BarkKind.Idle));
+        Assert.Equal(BarkKind.Goodbye, BarkKindRules.KindForCode("GOOD"));
+        Assert.Equal(BarkKind.Combat, BarkKindRules.KindForCode("COMT"));
+    }
+
+    [Fact]
+    public void Conversation_opens_combat_bark_from_COMT_topic()
+    {
+        var records = new FakeRecords(Topic(1, "COMT", Info(10, "Fight text.", "COMT")));
+        var conversation = new DialogueConversation(Npc, records, barkOnly: true, barkKind: BarkKind.Combat);
+        Assert.Equal(BarkKind.Combat, conversation.RequestedBark);
+        Assert.True(conversation.IsBarkOnly);
+        Assert.Equal("Fight text.", conversation.First.Line);
+    }
+
+    [Fact]
+    public void Conversation_opens_goodbye_bark_from_GOOD_topic()
+    {
+        var records = new FakeRecords(Topic(1, "GOOD", Info(11, "Farewell text.", "GOOD")));
+        var conversation = new DialogueConversation(Npc, records, barkOnly: true, barkKind: BarkKind.Goodbye);
+        Assert.Equal("Farewell text.", conversation.First.Line);
+    }
+
+    [Fact]
+    public void Conversation_player_line_carries_player_voice_flag_for_camera_cut()
+    {
+        var records = new FakeRecords(Topic(1, "GREE", Info(12, "Player asks.", "GREE", player: true)));
+        var conversation = new DialogueConversation(Npc, records);
+        var node = conversation.First;
+        Assert.True(node.Voice?.PlayerLine == true || node.SpeakerName == DialogueConversation.PlayerSpeakerName);
+    }
+}
