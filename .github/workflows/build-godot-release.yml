@@ -1,0 +1,300 @@
+name: Build Godot Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      godot_ref:
+        description: Branch, tag, or SHA in G-A-R-D-E-N/godot to build
+        required: false
+        type: string
+        default: main
+
+permissions:
+  contents: read
+
+env:
+  SCONS_FLAGS: dev_mode=yes module_text_server_fb_enabled=yes debug_symbols=no
+  GODOT_VERSION_STATUS: dev-double
+  PYTHONIOENCODING: utf8
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+  SCONS_CACHE_LIMIT: 3072
+  GODOT_TEST_WORKER_THREADS: "8"
+
+jobs:
+  linux-editor:
+    name: Linux editor (double, Mono)
+    runs-on: [self-hosted, linux, x64, colab-linux]
+    timeout-minutes: 240
+    outputs:
+      godot_sha: ${{ steps.godot_meta.outputs.godot_sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: G-A-R-D-E-N/godot
+          ref: ${{ inputs.godot_ref || 'main' }}
+
+      - name: Record Godot SHA
+        id: godot_meta
+        run: |
+          sha="$(git rev-parse HEAD)"
+          echo "GODOT_SHA=$sha"
+          echo "godot_sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5.4.0
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwayland-bin gdb
+          python -m pip install --disable-pip-version-check scons==4.11.1 zstandard
+          dotnet --version
+          scons --version
+          echo "SCONS_CACHE=$RUNNER_TEMP/scons-cache" >> "$GITHUB_ENV"
+          echo "CACHE_TIMESTAMP=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Restore SCons cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/scons-cache
+          key: scons-linux-editor-${{ steps.godot_meta.outputs.godot_sha }}
+          restore-keys: scons-linux-editor-
+
+      - name: Build editor
+        run: |
+          export GODOT_VERSION_STATUS="dev-double${GITHUB_RUN_NUMBER}"
+          scons platform=linuxbsd target=editor precision=double module_mono_enabled=yes tests=yes $SCONS_FLAGS -j"$(nproc)"
+
+      - name: Purge stale SCons cache entries
+        continue-on-error: true
+        run: python misc/scripts/purge_cache.py "$CACHE_TIMESTAMP" "$SCONS_CACHE"
+
+      - name: Save SCons cache
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/scons-cache
+          key: scons-linux-editor-${{ steps.godot_meta.outputs.godot_sha }}
+
+      - name: Generate Mono glue and build assemblies
+        run: |
+          export GODOT_VERSION_STATUS="dev-double${GITHUB_RUN_NUMBER}"
+          ./bin/godot.linuxbsd.editor.double.x86_64.mono --headless --generate-mono-glue modules/mono/glue
+          python modules/mono/build_scripts/build_assemblies.py --godot-output-dir=./bin --precision=double
+
+      - name: Gpak doctests
+        timeout-minutes: 10
+        run: |
+          stdbuf -oL -eL ./bin/godot.linuxbsd.editor.double.x86_64.mono --headless --test --tc="*Gpak*" --force-colors -s
+
+      - name: Unit tests
+        timeout-minutes: 45
+        run: |
+          stdbuf -oL -eL ./bin/godot.linuxbsd.editor.double.x86_64.mono --headless --test --force-colors -s &
+          pid=$!
+          (sleep 1200; echo "::error::Unit tests still running after 20 minutes; dumping thread stacks"; nproc
+            for g in "gdb" "sudo -n gdb"; do
+              out=$($g -p "$pid" -batch -ex "thread apply all bt" 2>&1 || true)
+              case "$out" in *"Thread "*) echo "$out" | tail -n 800; break ;; *) echo "$g: $out" | tail -n 5 ;; esac
+            done
+            grep -E "VmRSS|Threads" /proc/$pid/status || true
+            kill -9 "$pid") &
+          watchdog=$!
+          rc=0; wait "$pid" || rc=$?
+          kill "$watchdog" 2>/dev/null || true
+          wait "$watchdog" 2>/dev/null || true
+          exit "$rc"
+
+      - name: Package editor
+        run: |
+          mkdir -p package
+          cp bin/godot.linuxbsd.editor.double.x86_64.mono package/
+          cp -r bin/GodotSharp package/
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: godot-4.8-double-mono-linux64
+          path: package/
+          retention-days: 14
+
+  windows-editor:
+    name: Windows editor (MSVC, double, Mono)
+    runs-on: windows-latest
+    timeout-minutes: 240
+    outputs:
+      godot_sha: ${{ steps.godot_meta.outputs.godot_sha }}
+    env:
+      SCONS_CACHE_MSVC_CONFIG: true
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: G-A-R-D-E-N/godot
+          ref: ${{ inputs.godot_ref || 'main' }}
+
+      - name: Record Godot SHA
+        id: godot_meta
+        run: |
+          $sha = (git rev-parse HEAD).Trim()
+          Write-Host "GODOT_SHA=$sha"
+          "godot_sha=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5.4.0
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Install build tools
+        run: |
+          python -m pip install --disable-pip-version-check scons==4.11.1 zstandard
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet --version
+          python -m SCons --version
+          python misc/scripts/install_d3d12_sdk_windows.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python misc/scripts/install_accesskit.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "SCONS_CACHE=$env:RUNNER_TEMP\scons-cache" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CACHE_TIMESTAMP=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Restore SCons cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}\scons-cache
+          key: scons-windows-editor-${{ steps.godot_meta.outputs.godot_sha }}
+          restore-keys: scons-windows-editor-
+
+      - name: Build editor
+        run: |
+          $env:GODOT_VERSION_STATUS = "dev-double$env:GITHUB_RUN_NUMBER"
+          python -m SCons platform=windows target=editor precision=double module_mono_enabled=yes tests=yes windows_subsystem=console $env:SCONS_FLAGS.Split(' ') -j $env:NUMBER_OF_PROCESSORS
+
+      - name: Purge stale SCons cache entries
+        continue-on-error: true
+        run: python misc/scripts/purge_cache.py $env:CACHE_TIMESTAMP $env:SCONS_CACHE
+
+      - name: Save SCons cache
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}\scons-cache
+          key: scons-windows-editor-${{ steps.godot_meta.outputs.godot_sha }}
+
+      - name: Generate Mono glue and build assemblies
+        run: |
+          $env:GODOT_VERSION_STATUS = "dev-double$env:GITHUB_RUN_NUMBER"
+          ./bin/godot.windows.editor.double.x86_64.mono.exe --headless --generate-mono-glue modules/mono/glue
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python modules/mono/build_scripts/build_assemblies.py --godot-output-dir=./bin --precision=double
+
+      - name: Unit tests
+        timeout-minutes: 45
+        shell: pwsh
+        run: |
+          $tests = Start-Process -FilePath ./bin/godot.windows.editor.double.x86_64.mono.exe -ArgumentList '--headless', '--test', '--force-colors' -PassThru -NoNewWindow
+          if (-not $tests.WaitForExit(1200000)) {
+            Write-Host "::error::Unit tests still running after 20 minutes; capturing a hang dump"
+            $hang = Join-Path $env:RUNNER_TEMP "unit-tests-hang.dmp"
+            Get-Process -Id $tests.Id | Format-List Id, CPU, Threads, WorkingSet64 | Out-String | Write-Host
+            try {
+              $dump = Start-Process -FilePath "$env:SystemRoot\System32\rundll32.exe" -ArgumentList "C:\Windows\System32\comsvcs.dll, MiniDump $($tests.Id) $hang full" -PassThru -Wait -NoNewWindow
+              Write-Host "hang dump exit $($dump.ExitCode)"
+            } catch {
+              Write-Host "hang dump failed: $($_.Exception.Message)"
+            }
+            Stop-Process -Id $tests.Id -Force
+            exit 1
+          }
+          exit $tests.ExitCode
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: unit-tests-hang-dump
+          path: ${{ runner.temp }}/unit-tests-hang.dmp
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Mono shutdown tracker regression
+        run: python tests/mono_shutdown_tracker/run.py --candidate bin/godot.windows.editor.double.x86_64.mono.exe --output shutdown-tracker-logs
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: mono-shutdown-tracker-logs
+          path: shutdown-tracker-logs/
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Package editor
+        run: |
+          New-Item -ItemType Directory -Force package | Out-Null
+          Copy-Item bin\godot.windows.editor.double.x86_64.mono*.exe package\
+          Copy-Item bin\*.dll package\ -ErrorAction SilentlyContinue
+          Copy-Item -Recurse bin\GodotSharp package\
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: godot-4.8-double-mono-win64
+          path: package/
+          retention-days: 14
+
+  package-release:
+    name: Package release assets
+    needs: [linux-editor, windows-editor]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: godot-4.8-double-mono-win64
+          path: stage/win64
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: godot-4.8-double-mono-linux64
+          path: stage/linux64
+
+      - name: Zip release assets and write metadata
+        env:
+          GODOT_SHA: ${{ needs.linux-editor.outputs.godot_sha }}
+          WIN_GODOT_SHA: ${{ needs.windows-editor.outputs.godot_sha }}
+        run: |
+          set -euo pipefail
+          if [ "$GODOT_SHA" != "$WIN_GODOT_SHA" ]; then
+            echo "::error::Linux SHA ($GODOT_SHA) != Windows SHA ($WIN_GODOT_SHA)"
+            exit 1
+          fi
+          chmod +x stage/linux64/godot.*
+          mkdir -p assets
+          for p in win64 linux64; do
+            name=godot-4.8.0-dev-double-mono-$p.zip
+            test -n "$(ls stage/$p/godot.*.editor.double.x86_64.mono*)"
+            (cd stage/$p && python3 -m zipfile -c "../../assets/$name" .)
+            (cd assets && sha256sum "$name" > "$name.sha256")
+          done
+          pkg=$(ls stage/linux64/GodotSharp/Tools/nupkgs/ | sed -n 's/^Godot\.NET\.Sdk\.\(.*\)\.nupkg$/\1/p')
+          test -n "$pkg"
+          cat > assets/release-meta.txt <<EOF
+          GODOT_SHA=$GODOT_SHA
+          NUPKG_VERSION=$pkg
+          EOF
+          cat assets/release-meta.txt
+          ls -l assets
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: godot-release-assets
+          path: assets/
+          retention-days: 14
