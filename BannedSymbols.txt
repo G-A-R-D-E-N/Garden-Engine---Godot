@@ -1,0 +1,9 @@
+M:System.Environment.Exit(System.Int32);Libraries must return errors to the host instead of ending the process
+M:System.GC.Collect;Do not force collections; fix the allocation instead
+M:System.GC.Collect(System.Int32);Do not force collections; fix the allocation instead
+M:System.GC.Collect(System.Int32,System.GCCollectionMode);Do not force collections; fix the allocation instead
+M:System.GC.Collect(System.Int32,System.GCCollectionMode,System.Boolean);Do not force collections; fix the allocation instead
+M:System.GC.Collect(System.Int32,System.GCCollectionMode,System.Boolean,System.Boolean);Do not force collections; fix the allocation instead
+M:System.Diagnostics.Debugger.Launch;Debugger prompts must not ship in library code
+M:System.Threading.Thread.Abort;Thread.Abort is unsupported; use cooperative cancellation
+M:System.Threading.Thread.Abort(System.Object);Thread.Abort is unsupported; use cooperative cancellation
