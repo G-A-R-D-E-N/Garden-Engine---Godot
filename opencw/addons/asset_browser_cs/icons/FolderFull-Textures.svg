@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg id="FolderFull" xmlns="http://www.w3.org/2000/svg" version="1.1" viewBox="0 0 956.19 683.87">
+  <!-- Generator: Adobe Illustrator 30.6.0, SVG Export Plug-In . SVG Version: 2.1.4 Build 109)  -->
+  <defs>
+    <style>
+      .st0, .st1 {
+        stroke: #726242;
+      }
+
+      .st0, .st1, .st2 {
+        stroke-miterlimit: 10;
+      }
+
+      .st1 {
+        fill: #8e7d57;
+        stroke-width: 14px;
+      }
+
+      .st2 {
+        fill: #bfb194;
+        stroke: #b2a183;
+        stroke-width: 3px;
+      }
+    </style>
+  </defs>
+  <path class="st1" d="M584.44,243.54H29.2c-12.26,0-22.2-9.94-22.2-22.2V29.2c0-12.26,9.94-22.2,22.2-22.2h555.24c3.26.52,9.45,1.95,15.7,6.5,7.35,5.36,10.71,12.06,12.02,15.14,30.48,66.11,60.96,132.22,91.44,198.33-13.72,4.71-29.86,9.19-48.15,12.37-27.34,4.76-51.57,5.24-71.01,4.2h0Z"/>
+  <rect class="st2" x="31.74" y="34.31" width="524.32" height="140.76" rx="10.6" ry="10.6"/>
+  <rect class="st0" x="26" y="189.12" width="564.52" height="102.18"/>
+  <rect class="st1" x="7.01" y="114.34" width="942.18" height="562.53" rx="22.2" ry="22.2"/>
+  <sodipodi:namedview id="base" bordercolor="#666666" borderopacity="1.0" pagecolor="#ffffff" showgrid="true">
+    <inkscape:grid id="grid5776" dotted="true" originx="10.583334" originy="391.58329" type="xygrid"/>
+  </sodipodi:namedview>
+  <g>
+    <rect x="443.77" y="485.97" width="67.17" height="67.17"/>
+    <rect x="578.1" y="485.97" width="67.17" height="67.17"/>
+    <rect x="578.1" y="219.42" width="67.17" height="65.05"/>
+    <rect x="443.77" y="219.42" width="67.17" height="65.05"/>
+    <rect x="578.1" y="351.63" width="67.17" height="67.17"/>
+    <rect x="310.92" y="485.97" width="65.68" height="67.17"/>
+    <rect x="310.92" y="219.42" width="65.68" height="65.05"/>
+    <rect x="510.94" y="418.8" width="67.17" height="67.17"/>
+    <rect x="510.94" y="284.47" width="67.17" height="67.17"/>
+    <rect x="376.6" y="284.47" width="67.17" height="67.17"/>
+    <rect x="443.77" y="351.63" width="67.17" height="67.17"/>
+    <rect x="376.6" y="418.8" width="67.17" height="67.17"/>
+    <rect x="310.92" y="351.63" width="65.68" height="67.17"/>
+  </g>
+</svg>
