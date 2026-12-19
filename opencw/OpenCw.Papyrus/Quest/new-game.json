@@ -1,0 +1,10 @@
+{
+  "startingQuest": "01ED86:Fallout4.esm",
+  "worldspace": "SanctuaryHillsWorld",
+  "scene": "res://scenes/play/sanctuary_prewar.tscn",
+  "spawnMarker": "0A7D33:Fallout4.esm",
+  "x": -80302.86,
+  "y": 90827.945,
+  "z": 7856,
+  "heading": 2.5376022
+}
