@@ -150,6 +150,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y mingw-w64 mingw-w64-tools
+          sudo update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-posix
+          sudo update-alternatives --set x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw32-g++-posix
+          x86_64-w64-mingw32-gcc -v 2>&1 | grep '^Thread model:' | grep -q posix
+          x86_64-w64-mingw32-g++ -v 2>&1 | grep '^Thread model:' | grep -q posix
           python -m pip install --disable-pip-version-check scons==4.11.1 zstandard
           x86_64-w64-mingw32-gcc --version
           scons --version
@@ -198,6 +202,9 @@ jobs:
     runs-on: [self-hosted, linux, x64, colab-linux]
     timeout-minutes: 30
     steps:
+      - name: Clear staging directories
+        run: rm -rf stage assets
+
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: godot-4.8-double-mono-win64
