@@ -139,6 +139,20 @@ jobs:
             done
           fi
 
+      - name: Stage Linux library artifact
+        run: |
+          set -euo pipefail
+          mkdir -p artifact-linux
+          cp build-baker/libgarden_baker.so artifact-linux/libgarden_baker.so
+
+      - name: Upload Linux library artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: garden-baker-linux-x64
+          path: artifact-linux/libgarden_baker.so
+          retention-days: 14
+          if-no-files-found: error
+
   build-windows-mingw:
     name: Build & verify ABI (Windows MinGW)
     runs-on: ubuntu-latest
@@ -244,3 +258,17 @@ jobs:
             exit 1
           fi
           echo "Verified ${#syms[@]} exported symbol(s) in $dll"
+
+      - name: Stage Windows DLL artifact
+        run: |
+          set -euo pipefail
+          mkdir -p artifact-win
+          cp build-baker-win/garden_baker.dll artifact-win/garden_baker.dll
+
+      - name: Upload Windows DLL artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: garden-baker-win-x64
+          path: artifact-win/garden_baker.dll
+          retention-days: 14
+          if-no-files-found: error
