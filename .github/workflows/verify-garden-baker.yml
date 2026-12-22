@@ -1,0 +1,246 @@
+name: Verify standalone garden_baker
+
+on:
+  workflow_dispatch:
+    inputs:
+      godot_ref:
+        description: Branch, tag, or SHA in G-A-R-D-E-N/godot
+        required: false
+        type: string
+        default: main
+      extra_symbols:
+        description: Space-separated additional exported C ABI symbols to verify
+        required: false
+        type: string
+        default: ""
+      extra_smokes:
+        description: Space-separated additional smoke test binaries in build-baker/ to run
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux:
+    name: Build & smoke-test (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: G-A-R-D-E-N/godot
+          ref: ${{ inputs.godot_ref || 'main' }}
+          fetch-depth: 1
+
+      - name: Record Godot SHA
+        env:
+          GODOT_REF: ${{ inputs.godot_ref || 'main' }}
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          echo "Checked out G-A-R-D-E-N/godot ref=$GODOT_REF sha=$sha"
+          {
+            echo "### Checked-out Godot source"
+            echo "- Ref: \`$GODOT_REF\`"
+            echo "- SHA: \`$sha\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Configure and build libgarden_baker.so
+        run: |
+          set -euo pipefail
+          cmake --version
+          cmake -S GardenCore/baker_standalone -B build-baker \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGARDEN_BAKER_BUILD_SMOKE=ON \
+            -DGARDEN_BAKER_DOUBLE_PRECISION=ON
+          cmake --build build-baker --parallel
+
+      - name: Verify exported C ABI symbols
+        env:
+          EXTRA_SYMBOLS: ${{ inputs.extra_symbols }}
+        run: |
+          set -euo pipefail
+          if [ ! -f build-baker/libgarden_baker.so ]; then
+            echo "::error::libgarden_baker.so not found in build-baker/"
+            exit 1
+          fi
+          nm -D --defined-only build-baker/libgarden_baker.so | tee build-baker/symbols.txt
+          syms=(
+            garden_baker_abi_version
+            garden_baker_free_string
+            garden_baker_free_bytes
+            garden_baker_pack_audio_batch
+            garden_baker_pack_resources_batch
+            garden_baker_pack_animations_v1
+            garden_baker_compile_animations_v1
+          )
+          if [ -n "${EXTRA_SYMBOLS}" ]; then
+            case "${EXTRA_SYMBOLS}" in
+              *$'\n'*|*$'\r'*)
+                echo "::error::extra_symbols must be a single line"
+                exit 1
+                ;;
+            esac
+            extra_syms=()
+            read -ra extra_syms <<< "${EXTRA_SYMBOLS}" || true
+            for sym in "${extra_syms[@]}"; do
+              if [[ ! "${sym}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+                echo "::error::Invalid extra symbol name: ${sym}"
+                exit 1
+              fi
+              syms+=("${sym}")
+            done
+          fi
+          missing=()
+          for sym in "${syms[@]}"; do
+            if ! grep -qE "[[:space:]]T[[:space:]]+${sym}$" build-baker/symbols.txt; then
+              missing+=("${sym}")
+            fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing exported symbol(s) in build-baker/libgarden_baker.so: ${missing[*]}"
+            exit 1
+          fi
+          echo "Verified ${#syms[@]} exported symbol(s) in build-baker/libgarden_baker.so"
+
+      - name: Run smoke tests
+        env:
+          EXTRA_SMOKES: ${{ inputs.extra_smokes }}
+        run: |
+          set -euo pipefail
+          if [ ! -x ./build-baker/garden_baker_smoke ]; then
+            echo "::error::Smoke test binary not found or not executable: ./build-baker/garden_baker_smoke"
+            exit 1
+          fi
+          ./build-baker/garden_baker_smoke
+          if [ -n "${EXTRA_SMOKES}" ]; then
+            case "${EXTRA_SMOKES}" in
+              *$'\n'*|*$'\r'*)
+                echo "::error::extra_smokes must be a single line"
+                exit 1
+                ;;
+            esac
+            extra_smokes=()
+            read -ra extra_smokes <<< "${EXTRA_SMOKES}" || true
+            for smoke in "${extra_smokes[@]}"; do
+              if [[ ! "${smoke}" =~ ^[A-Za-z0-9_-]+$ ]]; then
+                echo "::error::Invalid smoke binary name: ${smoke}"
+                exit 1
+              fi
+              bin="./build-baker/${smoke}"
+              if [ ! -x "${bin}" ]; then
+                echo "::error::Extra smoke test binary not found or not executable: ${bin}"
+                exit 1
+              fi
+              echo "Running ${bin}"
+              "${bin}"
+            done
+          fi
+
+  build-windows-mingw:
+    name: Build & verify ABI (Windows MinGW)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: G-A-R-D-E-N/godot
+          ref: ${{ inputs.godot_ref || 'main' }}
+          fetch-depth: 1
+
+      - name: Record Godot SHA
+        env:
+          GODOT_REF: ${{ inputs.godot_ref || 'main' }}
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          echo "Checked out G-A-R-D-E-N/godot ref=$GODOT_REF sha=$sha"
+          {
+            echo "### Checked-out Godot source"
+            echo "- Ref: \`$GODOT_REF\`"
+            echo "- SHA: \`$sha\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install MinGW-w64 (POSIX threads)
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y mingw-w64 mingw-w64-tools
+          sudo update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-posix
+          sudo update-alternatives --set x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw32-g++-posix
+          if ! x86_64-w64-mingw32-gcc -v 2>&1 | grep '^Thread model:' | grep -q posix; then
+            echo "::error::x86_64-w64-mingw32-gcc is not using Thread model: posix"
+            exit 1
+          fi
+          if ! x86_64-w64-mingw32-g++ -v 2>&1 | grep '^Thread model:' | grep -q posix; then
+            echo "::error::x86_64-w64-mingw32-g++ is not using Thread model: posix"
+            exit 1
+          fi
+          x86_64-w64-mingw32-gcc --version
+
+      - name: Configure and build garden_baker.dll
+        run: |
+          set -euo pipefail
+          cmake --version
+          cmake -S GardenCore/baker_standalone -B build-baker-win \
+            -DCMAKE_TOOLCHAIN_FILE="$PWD/GardenCore/baker_standalone/cmake/mingw-w64-x86_64.cmake" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGARDEN_BAKER_BUILD_SMOKE=OFF \
+            -DGARDEN_BAKER_DOUBLE_PRECISION=ON
+          cmake --build build-baker-win --parallel
+
+      - name: Verify DLL dependencies and exported C ABI symbols
+        env:
+          EXTRA_SYMBOLS: ${{ inputs.extra_symbols }}
+        run: |
+          set -euo pipefail
+          dll=build-baker-win/garden_baker.dll
+          if [ ! -f "$dll" ]; then
+            echo "::error::garden_baker.dll not found in build-baker-win/"
+            exit 1
+          fi
+          x86_64-w64-mingw32-objdump -p "$dll" > build-baker-win/objdump.txt
+          grep -E 'DLL Name:' build-baker-win/objdump.txt | tee build-baker-win/dll_deps.txt
+          if grep -iE 'libgcc|libstdc\+\+|libwinpthread|libzstd' build-baker-win/dll_deps.txt; then
+            echo "::error::Unexpected MinGW/runtime DLL dependency in $dll"
+            exit 1
+          fi
+          syms=(
+            garden_baker_abi_version
+            garden_baker_free_string
+            garden_baker_free_bytes
+            garden_baker_pack_audio_batch
+            garden_baker_pack_resources_batch
+            garden_baker_pack_animations_v1
+            garden_baker_compile_animations_v1
+          )
+          if [ -n "${EXTRA_SYMBOLS}" ]; then
+            case "${EXTRA_SYMBOLS}" in
+              *$'\n'*|*$'\r'*)
+                echo "::error::extra_symbols must be a single line"
+                exit 1
+                ;;
+            esac
+            extra_syms=()
+            read -ra extra_syms <<< "${EXTRA_SYMBOLS}" || true
+            for sym in "${extra_syms[@]}"; do
+              if [[ ! "${sym}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+                echo "::error::Invalid extra symbol name: ${sym}"
+                exit 1
+              fi
+              syms+=("${sym}")
+            done
+          fi
+          missing=()
+          for sym in "${syms[@]}"; do
+            if ! grep -qE "^[[:space:]]+\[[[:space:]]*[0-9]+\][[:space:]]+(\+base\[[[:space:]]*[0-9]+\][[:space:]]+[0-9a-fA-F]+[[:space:]]+)?${sym}[[:space:]]*$" build-baker-win/objdump.txt; then
+              missing+=("${sym}")
+            fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing exported symbol(s) in $dll: ${missing[*]}"
+            exit 1
+          fi
+          echo "Verified ${#syms[@]} exported symbol(s) in $dll"
