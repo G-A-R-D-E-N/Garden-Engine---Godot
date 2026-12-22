@@ -77,6 +77,12 @@ jobs:
             garden_baker_compile_animations_v1
           )
           if [ -n "${EXTRA_SYMBOLS}" ]; then
+            case "${EXTRA_SYMBOLS}" in
+              *$'\n'*|*$'\r'*)
+                echo "::error::extra_symbols must be a single line"
+                exit 1
+                ;;
+            esac
             extra_syms=()
             read -ra extra_syms <<< "${EXTRA_SYMBOLS}" || true
             for sym in "${extra_syms[@]}"; do
@@ -110,6 +116,12 @@ jobs:
           fi
           ./build-baker/garden_baker_smoke
           if [ -n "${EXTRA_SMOKES}" ]; then
+            case "${EXTRA_SMOKES}" in
+              *$'\n'*|*$'\r'*)
+                echo "::error::extra_smokes must be a single line"
+                exit 1
+                ;;
+            esac
             extra_smokes=()
             read -ra extra_smokes <<< "${EXTRA_SMOKES}" || true
             for smoke in "${extra_smokes[@]}"; do
@@ -205,6 +217,12 @@ jobs:
             garden_baker_compile_animations_v1
           )
           if [ -n "${EXTRA_SYMBOLS}" ]; then
+            case "${EXTRA_SYMBOLS}" in
+              *$'\n'*|*$'\r'*)
+                echo "::error::extra_symbols must be a single line"
+                exit 1
+                ;;
+            esac
             extra_syms=()
             read -ra extra_syms <<< "${EXTRA_SYMBOLS}" || true
             for sym in "${extra_syms[@]}"; do
