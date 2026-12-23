@@ -1,0 +1,245 @@
+name: Build GardenConvert (Windows, encrypted)
+
+on:
+  workflow_dispatch:
+    inputs:
+      engine_ref:
+        description: Branch, tag, or commit SHA in G-A-R-D-E-N/Garden-Engine
+        required: false
+        type: string
+        default: main
+      recipient_pubkey_b64:
+        description: Base64-encoded SPKI PEM of ephemeral RSA-4096 public key
+        required: true
+        type: string
+      configuration:
+        description: .NET build configuration
+        required: false
+        type: choice
+        options:
+          - Release
+          - Debug
+        default: Release
+
+permissions: {}
+
+concurrency:
+  group: 'build-garden-convert-win-encrypted-${{ github.ref }}'
+  cancel-in-progress: false
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_NOLOGO: "1"
+
+jobs:
+  build-win-x64:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    environment: garden-engine-ci
+    steps:
+      - name: Set up .NET SDK
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Validate inputs and fetch private sources
+        id: fetch
+        shell: pwsh
+        env:
+          ENGINE_TOKEN: ${{ secrets.GE_PUBLIC_CI_TOKEN }}
+          RADICLE_TOKEN: ${{ secrets.GE_RADICLE_READ_TOKEN }}
+          ENGINE_REF: ${{ inputs.engine_ref || 'main' }}
+          PUBKEY_B64: ${{ inputs.recipient_pubkey_b64 }}
+          BUILD_CONFIG: ${{ inputs.configuration || 'Release' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:BUILD_CONFIG -notin @('Release', 'Debug')) { throw 'Unsupported build configuration.' }
+          if (-not $env:ENGINE_REF -or $env:ENGINE_REF -cnotmatch '^[0-9A-Za-z._/-]{1,128}$' -or $env:ENGINE_REF.StartsWith('-') -or $env:ENGINE_REF.Contains('..')) { throw 'Invalid engine ref.' }
+          if (-not $env:PUBKEY_B64) { throw 'Recipient public key is required.' }
+          try {
+            $pem = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:PUBKEY_B64))
+          } catch {
+            throw 'Recipient public key must be base64-encoded PEM.'
+          }
+          if (-not $pem.StartsWith('-----BEGIN PUBLIC KEY-----')) { throw 'Recipient public key must be an SPKI PEM.' }
+          $rsa = [System.Security.Cryptography.RSA]::Create()
+          try {
+            try { $rsa.ImportFromPem($pem) } catch { throw 'Recipient public key could not be loaded.' }
+            if ($rsa.KeySize -lt 4096) { throw 'Recipient public key must be RSA-4096 or stronger.' }
+          } finally {
+            $rsa.Dispose()
+          }
+          if (-not $env:ENGINE_TOKEN -or -not $env:RADICLE_TOKEN) { throw 'Read-only repository credentials are required.' }
+          function Fetch-Private([string]$repository, [string]$revision, [string]$directory, [string]$token) {
+            $auth = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("x-access-token:$token"))
+            Write-Output "::add-mask::$auth"
+            $env:GIT_CONFIG_COUNT = '1'
+            $env:GIT_CONFIG_KEY_0 = 'http.https://github.com/.extraheader'
+            $env:GIT_CONFIG_VALUE_0 = "AUTHORIZATION: basic $auth"
+            try {
+              git init --quiet $directory
+              git -C $directory remote add origin "https://github.com/G-A-R-D-E-N/$repository.git"
+              git -C $directory fetch --quiet --depth=1 origin $revision 2>&1 | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw 'Private source fetch failed.' }
+              git -C $directory checkout --quiet --detach FETCH_HEAD 2>&1 | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw 'Private source checkout failed.' }
+              if ($revision -cmatch '^[0-9a-f]{40}$') {
+                if ((git -C $directory rev-parse HEAD).Trim() -cne $revision) { throw 'Source revision mismatch.' }
+              }
+            } finally {
+              Remove-Item Env:GIT_CONFIG_COUNT, Env:GIT_CONFIG_KEY_0, Env:GIT_CONFIG_VALUE_0 -ErrorAction SilentlyContinue
+            }
+          }
+          Fetch-Private 'Garden-Engine' $env:ENGINE_REF 'engine' $env:ENGINE_TOKEN
+          $engineSha = (git -C engine rev-parse HEAD).Trim()
+          if ($engineSha -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid resolved engine SHA.' }
+          $pinMatch = Select-String -LiteralPath 'engine/opencw/native/radicle/CMakeLists.txt' -CaseSensitive -Pattern '^set\(RADICLE_COMMIT ([0-9a-f]{40})\)$'
+          if (-not $pinMatch) { throw 'Invalid Radicle pin.' }
+          $pin = $pinMatch.Matches.Groups[1].Value
+          if ($pin -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid Radicle pin.' }
+          Fetch-Private 'GardenTools' $pin 'radicle-src' $env:RADICLE_TOKEN
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "engine_sha=$engineSha"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "short_sha=$($engineSha.Substring(0, 10))"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "radicle_commit=$pin"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "config=$($env:BUILD_CONFIG)"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "config_lower=$($env:BUILD_CONFIG.ToLowerInvariant())"
+          Write-Output 'Private sources fetched'
+
+      - name: Build Radicle and publish GardenConvert (withheld logs)
+        shell: pwsh
+        env:
+          BUILD_CONFIG: ${{ steps.fetch.outputs.config }}
+          CL: /MP4
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $log = Join-Path $env:RUNNER_TEMP 'gc-build.log'
+          function Run-Quiet([string]$program, [string[]]$arguments) {
+            & $program @arguments *>> $log
+            if ($LASTEXITCODE -ne 0) { throw "$program failed (exit $LASTEXITCODE); private build output is withheld." }
+          }
+          try {
+            Push-Location engine
+            Write-Output 'Configuring Radicle'
+            Run-Quiet cmake @('-S', 'opencw/native/radicle', '-B', 'opencw/native/radicle/build', "-DFETCHCONTENT_SOURCE_DIR_RADICLE=$env:GITHUB_WORKSPACE/radicle-src")
+            Write-Output 'Building Radicle'
+            Run-Quiet cmake @('--build', 'opencw/native/radicle/build', '--config', 'Release', '--target', 'radicle_c', '--parallel', '4')
+            $radicleBin = Join-Path (Get-Location) 'opencw/native/radicle/bin'
+            foreach ($required in @('radicle.dll', 'Radicle.props')) {
+              if (-not (Test-Path -LiteralPath (Join-Path $radicleBin $required))) { throw "Missing Radicle build output: $required" }
+            }
+            $stageDir = Join-Path $env:RUNNER_TEMP 'gc-stage'
+            if (Test-Path -LiteralPath $stageDir) { Remove-Item -LiteralPath $stageDir -Recurse -Force }
+            New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+            Write-Output 'Restoring GardenConvert'
+            Run-Quiet dotnet @('restore', 'tools/GardenConvert/GardenConvert.csproj', '-r', 'win-x64', '-p:SelfContained=false')
+            Write-Output 'Publishing GardenConvert'
+            Run-Quiet dotnet @('publish', 'tools/GardenConvert/GardenConvert.csproj', '-c', $env:BUILD_CONFIG, '-r', 'win-x64', '--self-contained', 'false', '--no-restore', '-p:DebugType=none', '-p:DebugSymbols=false', '-o', $stageDir)
+            foreach ($dll in Get-ChildItem -LiteralPath $radicleBin -Filter '*.dll' -File) {
+              $dest = Join-Path $stageDir $dll.Name
+              if (-not (Test-Path -LiteralPath $dest)) { Copy-Item -LiteralPath $dll.FullName -Destination $dest -Force }
+            }
+            foreach ($required in @('GardenConvert.exe', 'GardenConvert.dll', 'GardenConvert.deps.json', 'GardenConvert.runtimeconfig.json', 'Radicle.Interop.dll', 'radicle.dll')) {
+              if (-not (Test-Path -LiteralPath (Join-Path $stageDir $required))) { throw "Missing GardenConvert runtime file: $required" }
+            }
+            $blocked = @('.cs', '.cpp', '.cc', '.c', '.h', '.hpp', '.csproj', '.props', '.targets', '.cmake', '.py', '.ps1', '.sh', '.pdb', '.lib', '.exp')
+            foreach ($file in Get-ChildItem -LiteralPath $stageDir -Recurse -File -Force) {
+              if ($blocked -contains $file.Extension.ToLowerInvariant()) { throw "Blocked file type in stage: $($file.Name)" }
+            }
+            Write-Output 'Running GardenConvert smoke check'
+            & (Join-Path $stageDir 'GardenConvert.exe') --version *>> $log
+            if ($LASTEXITCODE -ne 0) { throw "GardenConvert smoke check failed (exit $LASTEXITCODE); private output is withheld." }
+            Write-Output 'GardenConvert build completed'
+          } finally {
+            Pop-Location
+            Remove-Item -LiteralPath $log -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Encrypt payload and delete plaintext
+        shell: pwsh
+        env:
+          PUBKEY_B64: ${{ inputs.recipient_pubkey_b64 }}
+          ENGINE_SHA: ${{ steps.fetch.outputs.engine_sha }}
+          RADICLE_COMMIT: ${{ steps.fetch.outputs.radicle_commit }}
+          BUILD_CONFIG: ${{ steps.fetch.outputs.config }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $stageDir = Join-Path $env:RUNNER_TEMP 'gc-stage'
+          $zipPath = Join-Path $env:RUNNER_TEMP 'garden-convert.zip'
+          $encDir = Join-Path $env:RUNNER_TEMP 'gc-encrypted'
+          $aes = $null
+          $rsa = $null
+          $aesKey = $null
+          $plaintext = $null
+          try {
+            if (-not (Test-Path -LiteralPath $stageDir)) { throw 'Staged GardenConvert output is missing.' }
+            if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+            if (Test-Path -LiteralPath $encDir) { Remove-Item -LiteralPath $encDir -Recurse -Force }
+            New-Item -ItemType Directory -Path $encDir -Force | Out-Null
+            [IO.Compression.ZipFile]::CreateFromDirectory($stageDir, $zipPath, [IO.Compression.CompressionLevel]::Optimal, $false)
+            $plaintext = [IO.File]::ReadAllBytes($zipPath)
+            $aesKey = [byte[]]::new(32)
+            $nonce = [byte[]]::new(12)
+            [System.Security.Cryptography.RandomNumberGenerator]::Fill($aesKey)
+            [System.Security.Cryptography.RandomNumberGenerator]::Fill($nonce)
+            $ciphertext = [byte[]]::new($plaintext.Length)
+            $tag = [byte[]]::new(16)
+            $aes = [System.Security.Cryptography.AesGcm]::new($aesKey, 16)
+            $aes.Encrypt($nonce, $plaintext, $ciphertext, $tag)
+            $pem = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:PUBKEY_B64))
+            $rsa = [System.Security.Cryptography.RSA]::Create()
+            $rsa.ImportFromPem($pem)
+            if ($rsa.KeySize -lt 4096) { throw 'Recipient public key must be RSA-4096 or stronger.' }
+            $encKey = $rsa.Encrypt($aesKey, [System.Security.Cryptography.RSAEncryptionPadding]::OaepSHA256)
+            $plaintextHash = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($plaintext)).ToLowerInvariant()
+            [IO.File]::WriteAllBytes((Join-Path $encDir 'payload.enc'), $ciphertext)
+            [IO.File]::WriteAllBytes((Join-Path $encDir 'key.enc'), $encKey)
+            [IO.File]::WriteAllBytes((Join-Path $encDir 'nonce.bin'), $nonce)
+            [IO.File]::WriteAllBytes((Join-Path $encDir 'tag.bin'), $tag)
+            $meta = [ordered]@{
+              engine_sha = $env:ENGINE_SHA
+              radicle_commit = $env:RADICLE_COMMIT
+              configuration = $env:BUILD_CONFIG
+              zip_bytes = $plaintext.LongLength
+              plaintext_sha256 = $plaintextHash
+              cipher = 'aes-256-gcm'
+              key_wrap = 'rsa-oaep-sha256'
+            }
+            [IO.File]::WriteAllText((Join-Path $encDir 'meta.json'), ($meta | ConvertTo-Json -Depth 4), [Text.UTF8Encoding]::new($false))
+            Write-Output 'Encrypted GardenConvert payload prepared'
+          } finally {
+            if ($null -ne $aes) { $aes.Dispose() }
+            if ($null -ne $rsa) { $rsa.Dispose() }
+            if ($null -ne $aesKey) { [Array]::Clear($aesKey, 0, $aesKey.Length) }
+            if ($null -ne $plaintext) { [Array]::Clear($plaintext, 0, $plaintext.Length) }
+            Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $zipPath) { throw 'Plaintext archive cleanup failed.' }
+            if (Test-Path -LiteralPath $stageDir) { throw 'Staged plaintext cleanup failed.' }
+          }
+
+      - name: Cleanup private source checkouts
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $paths = @(
+            'engine',
+            'radicle-src',
+            (Join-Path $env:RUNNER_TEMP 'gc-stage'),
+            (Join-Path $env:RUNNER_TEMP 'garden-convert.zip'),
+            (Join-Path $env:RUNNER_TEMP 'gc-build.log')
+          )
+          foreach ($path in $paths) {
+            if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue }
+          }
+          Write-Output 'Private source cleanup completed'
+
+      - name: Upload encrypted artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: garden-convert-encrypted-${{ steps.fetch.outputs.short_sha }}-${{ steps.fetch.outputs.config_lower }}
+          path: ${{ runner.temp }}/gc-encrypted
+          retention-days: 1
+          if-no-files-found: error
