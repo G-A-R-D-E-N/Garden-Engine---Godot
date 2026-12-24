@@ -176,6 +176,8 @@ jobs:
             $stageDir = Join-Path $env:RUNNER_TEMP 'gc-stage'
             if (Test-Path -LiteralPath $stageDir) { Remove-Item -LiteralPath $stageDir -Recurse -Force }
             New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+            Write-Output 'Compiling the game project'
+            Run-Quiet dotnet @('build', 'opencw/OpenCommonwealth.csproj', '-c', 'Debug', '-p:UseSharedCompilation=false')
             Write-Output 'Restoring GardenConvert'
             Run-Quiet dotnet @('restore', 'tools/GardenConvert/GardenConvert.csproj', '-r', 'win-x64', '-p:SelfContained=false', "-p:Configuration=$env:BUILD_CONFIG")
             Write-Output 'Publishing GardenConvert'
@@ -187,6 +189,11 @@ jobs:
             foreach ($required in @('GardenConvert.exe', 'GardenConvert.dll', 'GardenConvert.deps.json', 'GardenConvert.runtimeconfig.json', 'Radicle.Interop.dll', 'radicle.dll')) {
               if (-not (Test-Path -LiteralPath (Join-Path $stageDir $required))) { throw "Missing GardenConvert runtime file: $required" }
             }
+            Write-Output 'Publishing the dev launcher'
+            $launcherDir = Join-Path $env:RUNNER_TEMP 'gc-launcher'
+            Run-Quiet dotnet @('publish', 'launcher/GardenLauncher/GardenLauncher.csproj', '-c', $env:BUILD_CONFIG, '-r', 'win-x64', '-p:DebugType=none', '-p:DebugSymbols=false', '-o', $launcherDir)
+            Copy-Item -LiteralPath (Join-Path $launcherDir 'dev.exe') -Destination $stageDir
+            Remove-Item -LiteralPath $launcherDir -Recurse -Force
             $blocked = @('.cs', '.cpp', '.cc', '.c', '.h', '.hpp', '.csproj', '.props', '.targets', '.cmake', '.py', '.ps1', '.sh', '.pdb', '.lib', '.exp')
             foreach ($file in Get-ChildItem -LiteralPath $stageDir -Recurse -File -Force) {
               if ($blocked -contains $file.Extension.ToLowerInvariant()) { throw "Blocked file type in stage: $($file.Name)" }
