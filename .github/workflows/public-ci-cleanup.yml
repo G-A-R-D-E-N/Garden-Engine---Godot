@@ -1,0 +1,147 @@
+name: Public CI cleanup
+
+on:
+  workflow_run:
+    workflows:
+      - opencw-tests
+      - launcher-tests
+      - devsync-tests
+      - setup-ci
+    types: [completed]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    name: Delete finished CI branches, runs and deployments
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: write
+      contents: write
+      deployments: write
+    steps:
+      - name: Delete ci branches whose runs have all finished
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cutoff=$(date -u -d '2 minutes ago' +%FT%TZ)
+          workers="${SWEEP_WORKERS:-8}"
+          running=0
+          gh api "repos/$REPO/git/matching-refs/heads/ci/" --paginate --jq '.[] | "\(.ref) \(.object.sha)"' > refs.txt
+          while read -r ref sha; do
+            [ -n "$ref" ] || continue
+            (
+              pushed=$(gh api "repos/$REPO/git/commits/$sha" --jq .committer.date 2>/dev/null || true)
+              [ -n "$pushed" ] && [[ "$pushed" < "$cutoff" ]] || exit 0
+              active=$(gh api "repos/$REPO/actions/runs?head_sha=$sha&per_page=100" --jq '[.workflow_runs[] | select(.status != "completed")] | length' 2>/dev/null || echo 1)
+              [ "$active" = 0 ] || exit 0
+              if gh api -X DELETE "repos/$REPO/git/$ref" >/dev/null 2>&1; then
+                echo "deleted $ref"
+              else
+                echo "could not delete $ref"
+              fi
+            ) &
+            running=$((running + 1))
+            if [ "$running" -ge "$workers" ]; then
+              wait -n || true
+              running=$((running - 1))
+            fi
+          done < refs.txt
+          wait
+
+      - name: Delete completed ci/* runs that are superseded or over three days old
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+          CURRENT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          cutoff=$(date -u -d '3 days ago' +%FT%TZ)
+          workers="${SWEEP_WORKERS:-8}"
+          declare -A latest=(["$BRANCH"]="$CURRENT")
+          gh api "repos/$REPO/actions/runs?status=completed&per_page=100" --paginate \
+            --jq '.workflow_runs[] | select((.head_branch // "") | startswith("ci/")) | "\(.id) \(.head_branch) \(.head_sha) \(.created_at)"' | sort -k4,4r -k1,1nr > runs.txt
+          rm -f run_failed.flag
+          running=0
+          while read -r id branch sha created; do
+            [ -n "$id" ] || continue
+            latest[$branch]=${latest[$branch]:-$sha}
+            [ "$sha" = "${latest[$branch]}" ] && [[ "$created" > "$cutoff" ]] && continue
+            (
+              if gh api -X DELETE "repos/$REPO/actions/runs/$id"; then
+                echo "deleted run $id ($branch ${sha:0:8})"
+              else
+                echo "could not delete run $id"
+                touch run_failed.flag
+              fi
+            ) &
+            running=$((running + 1))
+            if [ "$running" -ge "$workers" ]; then
+              wait -n || true
+              running=$((running - 1))
+            fi
+          done < runs.txt
+          wait
+          [ ! -f run_failed.flag ]
+
+      - name: Delete finished deployments
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cutoff=$(date -u -d '2 minutes ago' +%FT%TZ)
+          stale_cutoff=$(date -u -d '2 hours ago' +%FT%TZ)
+          workers="${SWEEP_WORKERS:-8}"
+          limit="${MAX_DELETIONS:-2500}"
+          gh api "repos/$REPO/deployments?environment=garden-engine-ci&per_page=100" --paginate \
+            --jq '.[] | "\(.id) \(.created_at)"' > deployments.txt
+          rm -f deploy_failed.flag
+          queued=0
+          running=0
+          while read -r id created; do
+            [ -n "$id" ] || continue
+            [[ "$created" < "$cutoff" ]] || continue
+            [ "$queued" -lt "$limit" ] || break
+            queued=$((queued + 1))
+            (
+              state=$(gh api "repos/$REPO/deployments/$id/statuses?per_page=1" --jq '.[0].state // ""' 2>/dev/null || true)
+              case "$state" in
+                success|failure|error|inactive) ;;
+                *)
+                  if [[ "$created" < "$stale_cutoff" ]]; then
+                    gh api -X POST "repos/$REPO/deployments/$id/statuses" -f state=inactive >/dev/null 2>&1 || true
+                  else
+                    exit 0
+                  fi
+                  ;;
+              esac
+              if ! gh api -X DELETE "repos/$REPO/deployments/$id" >/dev/null 2>&1; then
+                gh api -X POST "repos/$REPO/deployments/$id/statuses" -f state=inactive >/dev/null 2>&1 || true
+                if ! gh api -X DELETE "repos/$REPO/deployments/$id" >/dev/null 2>&1; then
+                  echo "could not delete deployment $id"
+                  touch deploy_failed.flag
+                  exit 0
+                fi
+              fi
+              echo "deleted deployment $id"
+            ) &
+            running=$((running + 1))
+            if [ "$running" -ge "$workers" ]; then
+              wait -n || true
+              running=$((running - 1))
+            fi
+          done < deployments.txt
+          wait
+          [ ! -f deploy_failed.flag ]
