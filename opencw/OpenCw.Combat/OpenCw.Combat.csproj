@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>OpenCommonwealth.Services.Combat</RootNamespace>
+    <AssemblyName>OpenCw.Combat</AssemblyName>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\OpenCw.Core\OpenCw.Core.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="OpenCw.Simulation" />
+    <InternalsVisibleTo Include="OpenCw.Ui" />
+    <InternalsVisibleTo Include="OpenCw.Ui.Tests" />
+    <InternalsVisibleTo Include="OpenCw.Papyrus.Tests" />
+    <InternalsVisibleTo Include="OpenCommonwealth" />
+    <InternalsVisibleTo Include="OpenCw.Winding.Tests" />
+  </ItemGroup>
+</Project>
