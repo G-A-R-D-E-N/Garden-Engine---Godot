@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>OpenCommonwealth.Net.Steam</RootNamespace>
+    <AssemblyName>OpenCw.Net.Steam</AssemblyName>
+    <IsPackable>false</IsPackable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\OpenCw.Core\OpenCw.Core.csproj" />
+    <ProjectReference Include="..\OpenCw.Net\OpenCw.Net.csproj" />
+  </ItemGroup>
+</Project>

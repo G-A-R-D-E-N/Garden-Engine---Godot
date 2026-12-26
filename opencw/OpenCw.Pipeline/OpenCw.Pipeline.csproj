@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>OpenCommonwealth</RootNamespace>
+    <IsPackable>false</IsPackable>
+    <RestoreAdditionalProjectSources>$(MSBuildThisFileDirectory)../nuget/godot-double-precision</RestoreAdditionalProjectSources>
+  </PropertyGroup>
+  <Import Project="..\native\radicle\bin\Radicle.props" Condition="Exists('..\native\radicle\bin\Radicle.props')" />
+  <ItemGroup>
+    <PackageReference Include="GodotSharp" Version="4.9.0-dev-double.9" />
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
+    <PackageReference Include="System.Diagnostics.PerformanceCounter" Version="11.0.1" />
+    <ProjectReference Include="$(RadicleSourceDir)/Radicle/bindings/csharp/Radicle.Interop/Radicle.Interop.csproj" />
+    <ProjectReference Include="..\OpenCw.Core\OpenCw.Core.csproj" />
+    <ProjectReference Include="..\OpenCw.World\OpenCw.World.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="..\Services\Rendering\Materials\solid_glass.tsv" Link="solid_glass.tsv" />
+  </ItemGroup>
+  <Target Name="RequireRadicle" BeforeTargets="ResolveProjectReferences" Condition="'$(RadicleSourceDir)' == ''">
+    <Error Text="Radicle is not built. Build native/radicle first so Radicle.props exists." />
+  </Target>
+</Project>
