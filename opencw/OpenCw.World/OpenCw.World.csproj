@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>OpenCommonwealth</RootNamespace>
+    <AssemblyName>OpenCw.World</AssemblyName>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
+    <ProjectReference Include="..\OpenCw.Core\OpenCw.Core.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="Lighting/InteriorLight/Rooms/void_cards.json" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="OpenCommonwealth" />
+    <InternalsVisibleTo Include="FarShadow.Tests" />
+    <InternalsVisibleTo Include="Hlod.Tests" />
+  </ItemGroup>
+</Project>
